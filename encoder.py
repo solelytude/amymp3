@@ -1,12 +1,25 @@
 import asyncio
 import json
+import os
 from pathlib import Path
 from profiles import lame_args
 
-async def run(*args):
+async def run(*args, timeout=None):
     p = await asyncio.create_subprocess_exec(*map(str,args), stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
-    out, err = await p.communicate()
-    if p.returncode: raise RuntimeError(err.decode(errors="replace")[-2000:])
+    limit = float(timeout or os.getenv("ANYMP3_FFMPEG_TIMEOUT_SECONDS", "3600"))
+    try:
+        out, err = await asyncio.wait_for(p.communicate(), timeout=limit)
+    except asyncio.TimeoutError as exc:
+        p.kill()
+        await p.communicate()
+        raise TimeoutError(f"Media process timed out after {limit:.0f} seconds") from exc
+    except asyncio.CancelledError:
+        if p.returncode is None:
+            p.kill()
+        await p.communicate()
+        raise
+    if p.returncode:
+        raise RuntimeError(err.decode(errors="replace")[-2000:])
     return out
 
 async def info(path):
