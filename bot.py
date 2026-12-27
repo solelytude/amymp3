@@ -8,6 +8,7 @@ import uuid
 from pathlib import Path
 
 from telegram import (
+    ReplyParameters,
     BotCommand, InlineKeyboardButton as B, InlineKeyboardMarkup as K,
     InputFile, MenuButtonCommands,
 )
@@ -81,8 +82,8 @@ def menu(k, token, cut=False):
     vals = values(k, selected_mode)
     rows = [[(str(v), f"pick:{token}:{selected_mode}:{v}")
              for v in vals[i:i + 3]] for i in range(0, len(vals), 3)]
-    rows.append([("🎙 Opus", f"pick:{token}:opus:0"),
-                 ("🔉 AAC", f"pick:{token}:m4a:0")])
+    rows.append([("🎙 Opus", f"pick:{token}:opus:{values(k, 'opus')[0]}"),
+                 ("🔉 AAC", f"pick:{token}:m4a:{values(k, 'm4a')[0]}")])
     if not cut:
         rows.append([("✂️ Duration", f"duration:{token}")])
     rows.append([("❌ Cancel", f"cancel:{token}")])
@@ -91,10 +92,8 @@ def menu(k, token, cut=False):
 
 def options_keyboard(k):
     return keyboard([
-        [("Custom Level", "opt:custom")],
         [("Levels Editor", "opt:editor")],
         [("Encoding Mode", "opt:modes")],
-        [("Captions Types", "opt:captions")],
         [("Clean Storage", "opt:clean")],
         [("Delete Files", "opt:deletefiles")],
         [("Help", "opt:help"), ("❌ Close", "opt:close")],
@@ -111,7 +110,7 @@ async def show(k, ctx, token):
     files = batch["files"]
     total = sum(f["size"] for f in files)
     await ctx.bot.send_message(
-        k[0], f"{len(files)} file(s) · {total / 1048576:.2f} MB · {mode(k).upper()} — choose level",
+        k[0], f"{len(files)} Files | {total / 1048576:.1f} MB | {mode(k).upper()} Target Bitrate:",
         reply_markup=menu(k, token))
 
 
@@ -146,81 +145,96 @@ async def wait_for_disk(file_size, protected=()):
         raise OSError("Insufficient managed disk space after cache cleanup")
 
 
+FAILURES = {
+    "DOWNLOAD": "Telegram download failed. Check connectivity, available disk space and the original file; resend it if necessary.",
+    "ENCODING": "The media could not be decoded or encoded. Check that it contains audio and is not damaged; try another copy or profile.",
+    "UPLOAD": "Telegram could not receive the output. Check connectivity and retry; the service may be temporarily unavailable.",
+    "DISK": "Not enough managed disk space. Clean Storage or try a smaller file.",
+    "OTHER": "An unexpected processing error occurred. Retry the file or check the deployment logs.",
+}
+failure_reports = {}
+
+def failure_kind(exc, stage):
+    if isinstance(exc, OSError) and getattr(exc, "errno", None) == 28:
+        return "DISK"
+    if "disk space" in str(exc).lower():
+        return "DISK"
+    return stage if stage in FAILURES else "OTHER"
+
+async def progress(status, stage, name, index, total):
+    if status:
+        try:
+            await status.edit_text(f"{stage} {name}\\n\\n🔃 Processing {index}/{total} ...   /cancel")
+        except TelegramError:
+            logger.warning("Could not update progress")
+
 async def _process_batch_locked(k, ctx, files, selected_mode, level, cut, status_message):
-    successes = 0
-    results = []
+    successes, failures = 0, []
     total = len(files)
     async with lock:
         try:
             for index, item in enumerate(files, 1):
+                stage = "DOWNLOAD"
                 try:
-                    if status_message:
-                        try:
-                            await status_message.edit_text(f"Processing… {index}/{total}")
-                        except TelegramError:
-                            logger.warning("Could not update batch progress message.")
+                    await progress(status_message, "📥 Downloading", item["name"], index, total)
                     await wait_for_disk(item["size"])
-                    source_path, cache_hit = await get_cached_telegram_file(
-                        ctx.bot, item["id"], item.get("unique_id"))
+                    source_path, _ = await get_cached_telegram_file(ctx.bot, item["id"], item.get("unique_id"))
                     ACTIVE_PATHS.add(source_path)
                     try:
+                        stage = "ENCODING"
+                        await progress(status_message, "🗜 Encoding", item["name"], index, total)
                         ext = {"opus": ".opus", "m4a": ".m4a"}.get(selected_mode, ".mp3")
-                        safe_stem = Path(item["name"]).stem or "audio"
-                        output_name = safe_stem + ext
+                        output_name = (Path(item["name"]).stem or "audio") + ext
                         with tempfile.TemporaryDirectory(prefix="anymp3_", dir=DATA_DIR) as td:
                             destination = Path(td) / ("output" + ext)
-                            elapsed, output_duration = await convert(
-                                source_path, destination, selected_mode, level,
-                                *(cut or (None, None)))
-                            if not destination.exists() or destination.stat().st_size == 0:
-                                raise RuntimeError("Encoder produced no output file")
-                            caption_type = store.get(["caption_type", *k], "original")
+                            elapsed, output_duration = await convert(source_path, destination, selected_mode, level, *(cut or (None, None)))
+                            if not destination.exists() or not destination.stat().st_size:
+                                raise RuntimeError("Encoder produced no output")
+                            stage = "UPLOAD"
+                            await progress(status_message, "📤 Uploading", item["name"], index, total)
+                            caption = f"/again_{item['source']}"
+                            original_caption = item.get("caption") or ""
+                            if original_caption:
+                                caption = original_caption[:1024-len(caption)-1] + "\\n" + caption
                             sent = None
                             for attempt in range(3):
                                 try:
                                     with destination.open("rb") as stream:
                                         upload = InputFile(stream, filename=output_name)
                                         upload.mimetype = "application/octet-stream"
-                                        sent = await ctx.bot.send_document(
-                                            chat_id=k[0], document=upload,
-                                            caption=(None if caption_type == "none" else
-                                                     (f"{output_name}\nMode: {selected_mode.upper()} · Level: {level}\n"
-                                                      f"Duration: {output_duration:.2f}s · Size: {destination.stat().st_size / 1048576:.2f} MB")
-                                                     if caption_type == "specs" else item.get("caption")),
-                                            read_timeout=600, write_timeout=600,
-                                            connect_timeout=60, pool_timeout=60)
+                                        sent = await ctx.bot.send_document(chat_id=k[0], document=upload,
+                                            caption=caption, disable_content_type_detection=True,
+                                            reply_parameters=ReplyParameters(message_id=item["source"], allow_sending_without_reply=True),
+                                            read_timeout=600, write_timeout=600, connect_timeout=60, pool_timeout=60)
                                     break
-                                except (NetworkError, TimedOut, RetryAfter):
+                                except (NetworkError, TimedOut, RetryAfter) as exc:
                                     if attempt == 2:
                                         raise
-                                    await asyncio.sleep(2 ** (attempt + 1))
+                                    delay = getattr(exc, "retry_after", 2 ** (attempt + 1))
+                                    if hasattr(delay, "total_seconds"):
+                                        delay = delay.total_seconds()
+                                    await asyncio.sleep(min(float(delay), 60))
                             try:
                                 store.put(["original", *k, sent.message_id], item)
+                                store.put(["source", *k, item["source"]], item)
                                 outputs = store.get(["outputs", *k], [])
                                 outputs.append(sent.message_id)
-                                store.put(["outputs", *k], outputs[-100:])
+                                store.put(["outputs", *k], outputs)
                             except Exception:
-                                logger.exception("Could not persist output history for message %s", sent.message_id)
+                                logger.exception("Could not persist output history")
                             successes += 1
-                            results.append(
-                                f"OK {item['name']} · {item['size'] / 1048576:.2f} MB"
-                                f" → {output_name} · {elapsed:.1f}s")
                     finally:
                         ACTIVE_PATHS.discard(source_path)
                 except asyncio.CancelledError:
                     raise
                 except Exception as exc:
                     logger.exception("Processing failed for %s", item["name"])
-                    results.append(f"FAIL {item['name']}: {str(exc)[:180] or type(exc).__name__}")
-                if status_message and index < total:
-                    try:
-                        await status_message.edit_text(f"Processing… {index}/{total} completed")
-                    except TelegramError:
-                        pass
+                    failures.append({"name": item["name"], "kind": failure_kind(exc, stage),
+                                     "detail": str(exc)[:300] or type(exc).__name__})
         except asyncio.CancelledError:
             if status_message:
                 try:
-                    await status_message.edit_text("❌ Processing cancelled.")
+                    await status_message.edit_text("✖️ Processing cancelled.")
                 except TelegramError:
                     pass
             raise
@@ -230,9 +244,15 @@ async def _process_batch_locked(k, ctx, files, selected_mode, level, cut, status
                     await status_message.delete()
                 except TelegramError:
                     pass
-    for offset in range(0, len(results), 5):
-        await ctx.bot.send_message(k[0], "\n".join(results[offset:offset + 5]))
-    await ctx.bot.send_message(k[0], f"Success {successes}/{total}")
+    report_id = uuid.uuid4().hex[:12]
+    failure_reports[k] = failures
+    store.put(["failures", *k], failures)
+    store.put(["last_batch", *k], files)
+    lines = [f"✔️ {successes} {'File' if successes == 1 else 'Files'} Encoded"]
+    if failures:
+        lines.append(f"✖️ {len(failures)} {'File' if len(failures) == 1 else 'Files'} Failed /reason")
+    lines.append("/again")
+    await ctx.bot.send_message(k[0], "\\n\\n".join(lines))
 
 
 async def process(k, ctx, files, selected_mode, level, cut, status_message):
