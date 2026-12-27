@@ -1,17 +1,55 @@
 # AnyMP3
+
 Telegram batch audio converter. Send audio or video files together; after a short quiet period one menu shows the count and total size. Files are processed sequentially. Results are sent as documents with original captions and a per-file duration/size report.
 
 - MP3: LAME 3.100, ABR (default 144), VBR or CBR. Change the mode and edit numeric levels in /options.
 - Opus and M4A: 192 kbps.
-- Duration: enter a start-end range in seconds or HH:MM:SS, then choose a format. The same range applies to every file in the batch; invalid ranges fail individually.
-- /again <output message ID>, or reply to an output with /again, reuses its original. References and settings persist in SQLite under DATA_DIR (default data); mount a Railway volume there to survive redeployments.
-- Native MP3 ID3 tags (including custom frames and artwork) are retained. Common cross-format tags are mapped by FFmpeg; artwork is transferred where supported. Format-specific tags cannot always be represented in another format.
+- Duration: enter a start-end range in seconds or HH:MM:SS, then choose a format.
+- /again <output message ID> reuses its original. References and settings persist in SQLite under DATA_DIR; mount a Railway volume at /app/data for persistence.
+- Native MP3 ID3 tags (including custom frames and artwork) are retained where the output format supports them.
 
-## Deployment
-Deploy this repository separately on Railway using the Dockerfile. Railway detects `.env.example` in the repository and offers its variables under Variables → Suggested Variables. Import them, then set TELEGRAM_BOT_TOKEN to the bot token. The token must be entered privately, never committed. Optionally set ALLOWED_USER_IDS to comma-separated numeric Telegram user IDs (empty permits everyone). Attach a Railway volume at /app/data for persistence; DATA_DIR defaults to /app/data in the container. Docker defaults do not create dashboard variables automatically; import the suggestions to create dashboard entries. The default Telegram Bot API has file size limits; large files require a compatible local Bot API deployment and corresponding client configuration.
+## Local Telegram Bot API
 
-## Railway variables
-Import the suggestions from .env.example in Railway and set the real bot token privately.
-ALLOWED_USER_IDS is a comma-separated allowlist; empty allows everyone. DATA_DIR defaults to /app/data in Docker; mount a volume there for persistence.
+AnyMP3 now uses the same self-hosted architecture as AnyMedia. The Docker image builds the official tdlib/telegram-bot-api server from source. At startup, run_bots.py launches it in --local mode on 127.0.0.1:8081, waits for readiness, and only then starts the bot. The API server is private to the container; no public Railway domain or extra service is needed. The Python client routes both Bot API requests and file downloads through this local server.
 
-The current implementation uses the HTTP Bot API, not MTProto: TELEGRAM_API_ID and TELEGRAM_API_HASH are not required or read. The other compatibility placeholders BOT_ADMIN_IDS, FFMPEG_PATH, FFPROBE_PATH, LOG_LEVEL, PROFILE1_TARGET_KIB_PER_30S, RAILWAY_CLI_PATH and RAILWAY_WORKSPACE_NAME are not currently read by this project. FFmpeg and FFprobe are invoked by name from PATH. Setting these placeholders alone does not enable functionality.
+Local mode removes the cloud Bot API's 20 MiB download limit and supports uploads up to 2000 MB. Practical limits still depend on Railway memory, temporary disk, storage, processing time, and Telegram's current limits.
+
+## Railway setup
+
+Deploy this repository as a Dockerfile service on Railway and set these variables privately:
+
+- TELEGRAM_BOT_TOKEN: token from @BotFather.
+- TELEGRAM_API_ID and TELEGRAM_API_HASH: application credentials from https://my.telegram.org/apps. Reuse the credentials already used by AnyMedia; these are not the bot token.
+- ALLOWED_USER_IDS: optional comma-separated numeric Telegram user IDs. Empty allows everyone.
+- DATA_DIR: defaults to /app/data; mount a Railway volume there if SQLite settings must survive redeploys.
+- TELEGRAM_BOT_API_BASE_URL: optional; defaults to http://127.0.0.1:8081. Do not expose this port publicly.
+
+One-time migration for an existing bot: before the first deployment using the local server, stop the bot and call the cloud Bot API logOut method for this bot token exactly once:
+https://api.telegram.org/bot<TELEGRAM_BOT_TOKEN>/logOut
+The response should contain "ok": true. Then deploy the local-server version. Do not run the same token against cloud and local Bot API servers simultaneously. Telegram may impose a short transition period after logout; if the local server reports that the token is still active elsewhere, wait and restart the Railway deployment.
+
+The Local Bot API server working directory is /tmp/telegram-api (ephemeral). The bot's SQLite database remains under DATA_DIR.
+
+## Build and tests
+
+The first Railway build compiles the official Telegram Bot API C++ server and can take longer and consume more build resources than a normal Python-only deployment. GitHub Actions runs unit tests and a Docker image build. A successful CI run does not replace the first live Railway deployment test.
+
+## Environment variables
+
+- TELEGRAM_BOT_TOKEN — required BotFather token.
+- TELEGRAM_API_ID and TELEGRAM_API_HASH — required credentials for the Local Bot API server.
+- TELEGRAM_BOT_API_BASE_URL — local API base URL; defaults to http://127.0.0.1:8081.
+- ALLOWED_USER_IDS — comma-separated numeric Telegram user IDs; empty allows everyone.
+- DATA_DIR — defaults to /app/data.
+
+Never commit bot tokens, API hashes, or other credentials.
+
+## Commands
+
+- /start — Start AnyMP3.
+- /options — Change MP3 mode and numeric quality levels.
+- /again <output message ID> — Reuse the original source for a previous output.
+
+## Persistent storage
+
+The SQLite database is stored under /app/data. Without a mounted Railway volume it may be lost when the container is replaced or redeployed. Attach a volume to /app/data if settings and original-file references must persist.
