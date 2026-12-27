@@ -13,7 +13,7 @@ from telegram.error import BadRequest, Forbidden, NetworkError, RetryAfter, Time
 
 logger = logging.getLogger("anymp3.cache")
 CACHE_DIR = Path(os.getenv("ANYMP3_CACHE_DIR", str(Path(os.getenv("DATA_DIR", "data")) / "cache")))
-CACHE_TTL_SECONDS = max(60, int(os.getenv("ANYMP3_CACHE_TTL_SECONDS", "3600")))
+CACHE_TTL_SECONDS = max(3600, int(os.getenv("ANYMP3_CACHE_TTL_SECONDS", "3600")))
 ACTIVE_PATHS = set()
 
 
