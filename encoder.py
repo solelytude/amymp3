@@ -160,7 +160,7 @@ async def convert(src, dest, mode, level=None, start=None, end=None):
             await run("ffmpeg","-v","error","-y","-i",raw,"-i",src,"-map","0:a:0","-map_metadata","1","-c:a","copy","-id3v2_version","3",dest)
         else:
             codec = {"opus":"libopus","m4a":"aac"}[mode]
-            await run("ffmpeg","-v","error","-y","-i",src,*cut,"-map","0:a:0","-map_metadata","0","-vn","-c:a",codec,"-b:a","192k",dest)
+            await run("ffmpeg","-v","error","-y","-i",src,*cut,"-map","0:a:0","-map_metadata","0","-vn","-c:a",codec,"-b:a",f"{int(level or 192)}k",dest)
         copy_tags(src, dest, mode)
         actual = await probe(dest)
         if abs(actual-duration) > 0.25: raise ValueError(f"Duration mismatch: {duration:.3f}s vs {actual:.3f}s")
