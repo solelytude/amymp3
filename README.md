@@ -2,10 +2,10 @@
 
 Telegram batch audio converter. Send audio or video files together; after a short quiet period one menu shows the count and total size. Files are processed sequentially. Results are sent as documents with original captions and a per-file duration/size report.
 
-- MP3: LAME 3.100, ABR (default 144), VBR or CBR. Change the mode and edit numeric levels in /options.
+- MP3: LAME 3.100, ABR (default 144), VBR or CBR. Change the mode, add custom levels, and edit numeric levels in /options.
 - Opus and M4A: 192 kbps.
 - Duration: enter a start-end range in seconds or HH:MM:SS, then choose a format.
-- /again <output message ID> reuses its original. References and settings persist in SQLite under DATA_DIR; mount a Railway volume at /app/data for persistence.
+- /again <output message ID> reuses its original. References, caption preferences, and settings persist in SQLite under DATA_DIR; mount a Railway volume at /app/data for persistence.\n- /cancel stops selection, editing, queued batches, or active encoding.\n- /options includes Custom Level, Levels Editor, Encoding Mode, Captions Types, Clean Storage, Delete Files, and Help. Caption modes are Original Caption, File Specs, and No Caption.
 - Native MP3 ID3 tags (including custom frames and artwork) are retained where the output format supports them.
 
 ## Local Telegram Bot API
