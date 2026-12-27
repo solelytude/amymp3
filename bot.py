@@ -14,6 +14,9 @@ from telegram import (
 )
 from telegram.error import NetworkError, RetryAfter, TelegramError, TimedOut
 from telegram.request import HTTPXRequest
+import delete_files
+from telegram.ext import TypeHandler
+from telegram import Update
 from telegram.ext import (
     Application, CallbackQueryHandler, CommandHandler, MessageHandler, filters,
 )
@@ -47,12 +50,8 @@ def build_application():
                            read_timeout=600, write_timeout=600, pool_timeout=60)
     updates = HTTPXRequest(connection_pool_size=4, connect_timeout=15,
                            read_timeout=40, write_timeout=30, pool_timeout=15)
-    return (
-        Application.builder().token(token)
-        .base_url(f"{base}/bot").base_file_url(f"{base}/file/bot")
-        .local_mode(True).request(request).get_updates_request(updates)
-        .post_init(post_init).build()
-    )
+    bot = delete_files.TrackingBot(token=token, base_url=f"{base}/bot", base_file_url=f"{base}/file/bot", local_mode=True, request=request, get_updates_request=updates)
+    return Application.builder().bot(bot).post_init(post_init).build()
 
 
 def keyboard(rows):
@@ -171,6 +170,7 @@ async def progress(status, stage, name, index, total):
 async def _process_batch_locked(k, ctx, files, selected_mode, level, cut, status_message):
     successes, failures = 0, []
     total = len(files)
+    store.put(["last_batch", *k], files)
     async with lock:
         try:
             for index, item in enumerate(files, 1):
@@ -244,10 +244,7 @@ async def _process_batch_locked(k, ctx, files, selected_mode, level, cut, status
                     await status_message.delete()
                 except TelegramError:
                     pass
-    report_id = uuid.uuid4().hex[:12]
-    failure_reports[k] = failures
     store.put(["failures", *k], failures)
-    store.put(["last_batch", *k], files)
     lines = [f"✔️ {successes} {'File' if successes == 1 else 'Files'} Encoded"]
     if failures:
         lines.append(f"✖️ {len(failures)} {'File' if len(failures) == 1 else 'Files'} Failed /reason")
@@ -318,8 +315,8 @@ async def reason(update, ctx):
         return await update.effective_message.reply_text("No failed files in the last batch.")
     lines = ["Failure reasons:"]
     for f in failures:
-        lines.append(f"{f['name']} — {f['kind']}\\n{FAILURES.get(f['kind'], FAILURES['OTHER'])}\\n{f['detail']}")
-    await update.effective_message.reply_text("\\n\\n".join(lines)[:4096])
+        lines.append(f"{f['name']} — {f['kind']}\n{FAILURES.get(f['kind'], FAILURES['OTHER'])}\n{f['detail']}")
+    await update.effective_message.reply_text("\n\n".join(lines)[:4096])
 
 
 async def cancel(update, ctx):
@@ -426,27 +423,16 @@ async def callback(update, ctx):
         return await query.edit_message_text("Caption type saved.",
                                               reply_markup=options_keyboard(k))
     if data == "opt:deletefiles":
-        outputs = store.get(["outputs", *k], [])
-        return await query.edit_message_text(
-            f"Delete Files — {len(outputs)} output message(s) are tracked.",
-            reply_markup=keyboard([[("Last 5", "delete:5"), ("Last 10", "delete:10")],
-                                   [("Last 20", "delete:20"), ("Last 50", "delete:50")],
-                                   [("All", "delete:all")], [("⬅ Back", "opt:back")]]))
+        return await query.edit_message_text("Delete Files — select the number of recent bot messages:",
+            reply_markup=keyboard([[("10", "delete:10"), ("24", "delete:24")],
+                [("50", "delete:50"), ("100", "delete:100")], [("⬅ Back", "opt:back")]]))
     if data.startswith("delete:"):
-        count_value = data.split(":", 1)[1]
-        outputs = store.get(["outputs", *k], [])
-        count = len(outputs) if count_value == "all" else min(len(outputs), int(count_value))
-        targets = outputs[-count:] if count else []
-        deleted = 0
-        for message_id in targets:
-            try:
-                await ctx.bot.delete_message(chat_id=k[0], message_id=message_id)
-                deleted += 1
-            except TelegramError:
-                pass
-        store.put(["outputs", *k], outputs[:-count] if count else outputs)
-        return await query.edit_message_text(f"Deleted {deleted}/{count} output message(s).",
-                                              reply_markup=options_keyboard(k))
+        value = data.split(":", 1)[1]
+        if value not in {"10", "24", "50", "100"}:
+            return
+        ok, failed = await delete_files.delete_recent(ctx.bot, k[0], int(value), query.message.message_id)
+        return await query.edit_message_text(f"Deleted {ok} bot message(s). Could not delete {failed}; Telegram may restrict older messages.",
+            reply_markup=keyboard([[("⬅ Back", "opt:back")]]))
     if data == "opt:editor":
         rows = []
         for m in (*MODES, "m4a", "opus"):
@@ -483,9 +469,8 @@ async def callback(update, ctx):
         editing.pop(k, None)
         return await query.delete_message()
     if parts[0] == "duration":
-        editing[k] = ("duration", batch["token"])
-        return await query.edit_message_text(
-            "Duration: choose a level")
+        batch["duration_select"] = True
+        return await query.edit_message_text("Duration: choose a level", reply_markup=menu(k, batch["token"], True))
     if parts[0] == "pick":
         _, token, selected_mode, raw_level = parts
         if selected_mode not in (*MODES, "opus", "m4a"):
@@ -568,6 +553,7 @@ async def post_init(application):
     DATA_DIR.mkdir(parents=True, exist_ok=True)
     CACHE_DIR.mkdir(parents=True, exist_ok=True)
     store = Store()
+    delete_files.store = store
     commands = [
         BotCommand("start", "Start AnyMP3"),
         BotCommand("options", "Encoding settings"),
@@ -593,6 +579,7 @@ def main():
     if not os.getenv("TELEGRAM_BOT_TOKEN", "").strip():
         raise SystemExit("TELEGRAM_BOT_TOKEN is missing.")
     app = build_application()
+    app.add_handler(TypeHandler(Update, delete_files.observe), group=-1)
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("monthly", monthly))
     app.add_handler(CommandHandler("options", options))
