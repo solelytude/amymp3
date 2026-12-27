@@ -1,8 +1,20 @@
+FROM debian:bookworm-slim AS telegram-api-build
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    git cmake make g++ gperf libssl-dev zlib1g-dev ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+RUN git clone --recursive https://github.com/tdlib/telegram-bot-api.git /src \
+    && cmake -S /src -B /build -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_FLAGS_RELEASE="-O2 -DNDEBUG" \
+    && cmake --build /build --target telegram-bot-api --parallel 4
+
 FROM python:3.11-slim-bookworm
-RUN apt-get update && apt-get install -y --no-install-recommends ffmpeg lame && rm -rf /var/lib/apt/lists/* && lame --version | grep '3.100'
+ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 DATA_DIR=/app/data
+RUN apt-get update && apt-get install -y --no-install-recommends ffmpeg lame ca-certificates \
+    && rm -rf /var/lib/apt/lists/* && lame --version | grep '3.100'
+COPY --from=telegram-api-build /build/telegram-bot-api /usr/local/bin/telegram-bot-api
 WORKDIR /app
-ENV DATA_DIR=/app/data
 COPY requirements.txt .
-RUN pip install --no-cache-dir -r requirements.txt
+RUN python -m pip install --no-cache-dir --upgrade pip && python -m pip install --no-cache-dir -r requirements.txt
 COPY . .
-CMD ["python","bot.py"]
+RUN useradd --create-home --uid 10001 app && mkdir -p /app/data /tmp/telegram-api && chown -R app:app /app /tmp/telegram-api
+USER app
+CMD ["python", "run_bots.py"]
