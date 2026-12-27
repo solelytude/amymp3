@@ -151,7 +151,6 @@ FAILURES = {
     "DISK": "Not enough managed disk space. Clean Storage or try a smaller file.",
     "OTHER": "An unexpected processing error occurred. Retry the file or check the deployment logs.",
 }
-failure_reports = {}
 
 def failure_kind(exc, stage):
     if isinstance(exc, OSError) and getattr(exc, "errno", None) == 28:
@@ -363,6 +362,8 @@ def parse_time(value):
     parts = value.split(":")
     if len(parts) > 3 or not all(re.fullmatch(r"\d+(?:\.\d+)?", p) for p in parts):
         raise ValueError("Invalid time")
+    if len(parts) > 1 and any(float(p) >= 60 for p in parts[1:]):
+        raise ValueError("Invalid minutes or seconds")
     seconds = 0.0
     for part in parts:
         seconds = seconds * 60 + float(part)
@@ -481,7 +482,7 @@ async def callback(update, ctx):
         cut = batch.get("cut")
         files = list(batch["files"])
         batches.pop(k, None)
-        await query.edit_message_text(f"Processing… 0/{len(files)}")
+        await query.edit_message_text(f"🔃 Processing 0/{len(files)} ...   /cancel")
         task = ctx.application.create_task(
             process(k, ctx, files, selected_mode,
                     int(raw_level) if raw_level.isdigit() else 0, cut, query.message))
@@ -532,8 +533,9 @@ async def text_handler(update, ctx):
             raise ValueError()
         start_text, end_text = value.split("-", 1)
         start, end = parse_time(start_text.strip()), parse_time(end_text.strip())
-        if start >= end:
+        if start == end:
             raise ValueError()
+        start, end = sorted((start, end))
         batch["cut"] = (start, end)
         batch["duration_select"] = False
         editing.pop(k, None)
