@@ -164,7 +164,7 @@ def failure_kind(exc, stage):
 async def progress(status, stage, name, index, total):
     if status:
         try:
-            await status.edit_text(f"{stage} {name}\\n\\n🔃 Processing {index}/{total} ...   /cancel")
+            await status.edit_text(f"{stage} {name}\n\n🔃 Processing {index}/{total} ...   /cancel")
         except TelegramError:
             logger.warning("Could not update progress")
 
@@ -195,7 +195,7 @@ async def _process_batch_locked(k, ctx, files, selected_mode, level, cut, status
                             caption = f"/again_{item['source']}"
                             original_caption = item.get("caption") or ""
                             if original_caption:
-                                caption = original_caption[:1024-len(caption)-1] + "\\n" + caption
+                                caption = original_caption[:1024-len(caption)-1] + "\n" + caption
                             sent = None
                             for attempt in range(3):
                                 try:
@@ -252,7 +252,7 @@ async def _process_batch_locked(k, ctx, files, selected_mode, level, cut, status
     if failures:
         lines.append(f"✖️ {len(failures)} {'File' if len(failures) == 1 else 'Files'} Failed /reason")
     lines.append("/again")
-    await ctx.bot.send_message(k[0], "\\n\\n".join(lines))
+    await ctx.bot.send_message(k[0], "\n\n".join(lines))
 
 
 async def process(k, ctx, files, selected_mode, level, cut, status_message):
@@ -272,19 +272,54 @@ async def again(update, ctx):
     k = key(update)
     if not allowed(k):
         return
-    message = update.effective_message
-    raw_id = ctx.args[0] if ctx.args else (
-        str(message.reply_to_message.message_id) if message.reply_to_message else "")
-    if not raw_id.isdigit():
-        return await message.reply_text("Use /again <output message ID>.")
-    item = store.get(["original", *k, int(raw_id)])
-    if not item:
-        return await message.reply_text("Original source unavailable; send the source file again.")
-    batch = {"files": [item], "last": time.monotonic() - DEBOUNCE,
+    msg = update.effective_message
+    args = getattr(ctx, "args", []) or []
+    if args:
+        if not str(args[0]).isdigit():
+            return await msg.reply_text("Use /again or /again_<source message ID>.")
+        item = store.get(["source", *k, int(args[0])])
+        if item is None:
+            item = store.get(["original", *k, int(args[0])])
+        files = [item] if item else []
+    elif msg.reply_to_message:
+        item = store.get(["original", *k, msg.reply_to_message.message_id])
+        files = [item] if item else []
+    else:
+        files = store.get(["last_batch", *k], [])
+    if not files:
+        return await msg.reply_text("Original source unavailable. Send the files again.")
+    # Forward the original messages, as in AnyMedia; retain the original source ID
+    # so subsequent retries and captions continue to refer to the same source.
+    restored = []
+    for item in files:
+        try:
+            await ctx.bot.forward_message(chat_id=k[0], from_chat_id=k[0], message_id=item["source"])
+            restored.append(item)
+        except TelegramError:
+            logger.warning("Could not forward source %s; reusing Telegram file ID", item["source"])
+            restored.append(item)
+    batch = {"files": restored, "last": time.monotonic() - DEBOUNCE,
              "token": uuid.uuid4().hex[:12]}
     batches[k] = batch
-    await message.reply_text("Original source restored. Choose an encoding profile.")
     await show(k, ctx, batch["token"])
+
+async def indexed_again(update, ctx):
+    match = re.fullmatch(r"/again_([0-9]+)(?:@\w+)?", (update.effective_message.text or "").split()[0])
+    if match:
+        from types import SimpleNamespace
+        await again(update, SimpleNamespace(args=[match.group(1)], bot=ctx.bot, application=ctx.application))
+
+async def reason(update, ctx):
+    k = key(update)
+    if not allowed(k):
+        return
+    failures = store.get(["failures", *k], [])
+    if not failures:
+        return await update.effective_message.reply_text("No failed files in the last batch.")
+    lines = ["Failure reasons:"]
+    for f in failures:
+        lines.append(f"{f['name']} — {f['kind']}\\n{FAILURES.get(f['kind'], FAILURES['OTHER'])}\\n{f['detail']}")
+    await update.effective_message.reply_text("\\n\\n".join(lines)[:4096])
 
 
 async def cancel(update, ctx):
@@ -315,6 +350,11 @@ async def options(update, ctx):
                                                   reply_markup=options_keyboard(k))
 
 
+async def monthly(update, ctx):
+    if allowed(key(update)):
+        await update.effective_message.reply_text("Railway usage is not configured for this bot.")
+
+
 async def start(update, ctx):
     if allowed(key(update)):
         await update.effective_message.reply_text(
@@ -343,11 +383,12 @@ async def callback(update, ctx):
     if data == "opt:close":
         editing.pop(k, None)
         return await query.delete_message()
+    if data == "opt:errors":
+        return await query.edit_message_text("Errors and Causes:\n\n" + "\n\n".join(f"{k}: {v}" for k, v in FAILURES.items()), reply_markup=keyboard([[("⬅ Back", "opt:help")]]))
     if data == "opt:help":
         return await query.edit_message_text(
-            "Send audio files and select ABR, VBR, CBR, Opus or AAC. "
-            "/cancel stops the current operation. /again <output message ID> reuses its source.",
-            reply_markup=keyboard([[("⬅ Back", "opt:back")]]))
+            "Send audio or video files, choose a profile, and wait for the batch. /cancel stops processing. /again repeats the last batch; /again_ID repeats one source. /reason explains failures.",
+            reply_markup=keyboard([[("Errors and Causes", "opt:errors")], [("⬅ Back", "opt:back")]]))
     if data == "opt:back":
         editing.pop(k, None)
         return await query.edit_message_text("AnyMP3 Options", reply_markup=options_keyboard(k))
@@ -408,7 +449,7 @@ async def callback(update, ctx):
                                               reply_markup=options_keyboard(k))
     if data == "opt:editor":
         rows = []
-        for m in MODES:
+        for m in (*MODES, "m4a", "opus"):
             vals = values(k, m)
             rows.extend([[(f"{m.upper()} · {v}", f"level:{m}:{i}")]
                          for i, v in enumerate(vals)])
@@ -444,11 +485,14 @@ async def callback(update, ctx):
     if parts[0] == "duration":
         editing[k] = ("duration", batch["token"])
         return await query.edit_message_text(
-            "Send start-end (seconds or HH:MM:SS), e.g. 10-45. Use /cancel to exit.")
+            "Duration: choose a level")
     if parts[0] == "pick":
         _, token, selected_mode, raw_level = parts
         if selected_mode not in (*MODES, "opus", "m4a"):
             return
+        if not batch.get("cut") and batch.get("duration_select"):
+            editing[k] = ("duration", token, selected_mode, raw_level)
+            return await query.edit_message_text("Send the time range as text: HH:MM:SS - HH:MM:SS\nExample: 00:20:11 - 00:18:00\n\n00:00:00 - 00:00:00")
         cut = batch.get("cut")
         files = list(batch["files"])
         batches.pop(k, None)
@@ -494,7 +538,7 @@ async def text_handler(update, ctx):
             editing.pop(k, None)
             return await update.effective_message.reply_text(
                 "Level updated.", reply_markup=options_keyboard(k))
-        _, token = state
+        _, token, selected_mode, raw_level = state
         batch = batches.get(k)
         if not batch or batch["token"] != token:
             editing.pop(k, None)
@@ -506,9 +550,15 @@ async def text_handler(update, ctx):
         if start >= end:
             raise ValueError()
         batch["cut"] = (start, end)
+        batch["duration_select"] = False
         editing.pop(k, None)
-        await update.effective_message.reply_text(
-            "Choose format for selected duration.", reply_markup=menu(k, token, True))
+        status = await update.effective_message.reply_text(f"🔃 Processing 0/{len(batch[\"files\"])} ... /cancel")
+        files = list(batch["files"])
+        batches.pop(k, None)
+        task = ctx.application.create_task(process(k, ctx, files, selected_mode, int(raw_level), (start, end), status))
+        tasks = processing_tasks.setdefault(k, set())
+        tasks.add(task)
+        task.add_done_callback(lambda done: tasks.discard(done))
     except (ValueError, TypeError, IndexError):
         await update.effective_message.reply_text("Invalid value. Try again, or use /cancel.")
 
@@ -521,9 +571,7 @@ async def post_init(application):
     commands = [
         BotCommand("start", "Start AnyMP3"),
         BotCommand("options", "Encoding settings"),
-        BotCommand("help", "Usage and commands"),
-        BotCommand("again", "Re-encode using a source"),
-        BotCommand("cancel", "Cancel current operation"),
+        BotCommand("monthly", "Railway usage"),
     ]
     await application.bot.set_my_commands(commands)
     await application.bot.set_chat_menu_button(menu_button=MenuButtonCommands())
@@ -546,9 +594,12 @@ def main():
         raise SystemExit("TELEGRAM_BOT_TOKEN is missing.")
     app = build_application()
     app.add_handler(CommandHandler("start", start))
+    app.add_handler(CommandHandler("monthly", monthly))
     app.add_handler(CommandHandler("options", options))
     app.add_handler(CommandHandler("help", help_command))
     app.add_handler(CommandHandler("again", again))
+    app.add_handler(CommandHandler("reason", reason))
+    app.add_handler(MessageHandler(filters.Regex(r"^/again_[0-9]+(?:@\w+)?(?:\s|$)"), indexed_again))
     app.add_handler(CommandHandler("cancel", cancel))
     app.add_handler(CallbackQueryHandler(callback))
     app.add_handler(MessageHandler(filters.Document.ALL | filters.AUDIO | filters.VIDEO |
