@@ -9,27 +9,86 @@ async def run(*args):
     if p.returncode: raise RuntimeError(err.decode(errors="replace")[-2000:])
     return out
 
+async def info(path):
+    return json.loads(await run("ffprobe","-v","error","-show_format","-show_streams","-of","json",path))
+
 async def probe(path):
-    data = json.loads(await run("ffprobe","-v","error","-show_format","-show_streams","-of","json",path))
+    data = await info(path)
     audio = next((s for s in data["streams"] if s["codec_type"] == "audio"), None)
     if not audio: raise ValueError("No audio stream")
     duration = float(audio.get("duration") or data["format"].get("duration") or 0)
     if duration <= 0: raise ValueError("Unknown duration")
     return duration
 
-async def convert(src, dest, mode, level=None):
+def copy_tags(src, dest, mode):
+    # Native tags are retained where the destination format supports them.
+    from mutagen import File
+    from mutagen.id3 import ID3, ID3NoHeaderError, APIC
+    from mutagen.mp4 import MP4, MP4Cover
+    from mutagen.oggopus import OggOpus
+    import base64
+    source = File(src)
+    if source is None or not source.tags: return
+    if mode in ("abr","vbr","cbr"):
+        try:
+            tags = ID3(src)
+        except ID3NoHeaderError:
+            try: tags = ID3(dest)
+            except ID3NoHeaderError: tags = ID3()
+            if isinstance(source, MP4):
+                for i, cover in enumerate(source.tags.get("covr", [])):
+                    mime = "image/png" if cover.imageformat == MP4Cover.FORMAT_PNG else "image/jpeg"
+                    tags.add(APIC(encoding=3,mime=mime,type=3,desc=str(i),data=bytes(cover)))
+            elif isinstance(source, OggOpus):
+                from mutagen.flac import Picture
+                for i, encoded in enumerate(source.tags.get("metadata_block_picture", [])):
+                    try:
+                        pic = Picture(base64.b64decode(encoded))
+                        tags.add(APIC(encoding=3,mime=pic.mime,type=pic.type,desc=str(i),data=pic.data))
+                    except (ValueError, TypeError): pass
+        tags.save(dest, v2_version=3)
+    elif mode == "m4a":
+        target = MP4(dest)
+        if isinstance(source, MP4):
+            target.tags = source.tags
+        elif isinstance(source.tags, ID3):
+            covers = source.tags.getall("APIC")
+            if covers:
+                target.tags["covr"] = [MP4Cover(x.data, imageformat=MP4Cover.FORMAT_PNG if x.mime=="image/png" else MP4Cover.FORMAT_JPEG) for x in covers]
+        target.save()
+    elif mode == "opus":
+        target = OggOpus(dest)
+        if isinstance(source, OggOpus):
+            target.tags.clear()
+            target.tags.update(source.tags)
+        elif isinstance(source.tags, ID3):
+            from mutagen.flac import Picture
+            for cover in source.tags.getall("APIC"):
+                pic = Picture(); pic.type=cover.type; pic.mime=cover.mime; pic.data=cover.data
+                target.tags.setdefault("metadata_block_picture", []).append(base64.b64encode(pic.write()).decode("ascii"))
+        target.save()
+
+async def convert(src, dest, mode, level=None, start=None, end=None):
     src, dest = Path(src), Path(dest)
     duration = await probe(src)
+    if start is not None or end is not None:
+        start = 0 if start is None else float(start)
+        end = duration if end is None else float(end)
+        if not 0 <= start < end <= duration + 0.05: raise ValueError("Invalid duration range")
+        duration = min(end, duration) - start
+    cut = []
+    if start is not None: cut = ["-ss", str(start), "-t", str(duration)]
     wav = dest.with_suffix(".tmp.wav")
     raw = dest.with_suffix(".raw.mp3")
     try:
         if mode in ("abr","vbr","cbr"):
-            await run("ffmpeg","-v","error","-y","-i",src,"-map","0:a:0","-vn","-c:a","pcm_s16le",wav)
+            await run("ffmpeg","-v","error","-y","-i",src,*cut,"-map","0:a:0","-vn","-c:a","pcm_s16le",wav)
             await run("lame","--silent",*lame_args(mode,level),wav,raw)
             await run("ffmpeg","-v","error","-y","-i",raw,"-i",src,"-map","0:a:0","-map_metadata","1","-c:a","copy","-id3v2_version","3",dest)
         else:
             codec = {"opus":"libopus","m4a":"aac"}[mode]
-            await run("ffmpeg","-v","error","-y","-i",src,"-map","0:a:0","-map_metadata","0","-vn","-c:a",codec,"-b:a","192k",dest)
+            await run("ffmpeg","-v","error","-y","-i",src,*cut,"-map","0:a:0","-map_metadata","0","-vn","-c:a",codec,"-b:a","192k",dest)
+        copy_tags(src, dest, mode)
         actual = await probe(dest)
         if abs(actual-duration) > 0.25: raise ValueError(f"Duration mismatch: {duration:.3f}s vs {actual:.3f}s")
         return duration, actual
