@@ -18,19 +18,26 @@ def stop(signum=None, frame=None):
             child.terminate()
 
 
+def build_api_command():
+    api_id = os.getenv("TELEGRAM_API_ID", "").strip()
+    api_hash = os.getenv("TELEGRAM_API_HASH", "").strip()
+    if not api_id or not api_hash:
+        raise SystemExit("Set TELEGRAM_API_ID and TELEGRAM_API_HASH for the Local Telegram Bot API server.")
+    return [
+        "telegram-bot-api", "--api-id=" + api_id, "--api-hash=" + api_hash,
+        "--local", "--http-ip-address=127.0.0.1", "--http-port=8081",
+        "--dir=/tmp/telegram-api", "--verbosity=0",
+    ]
+
+
 def main():
     signal.signal(signal.SIGTERM, stop)
     signal.signal(signal.SIGINT, stop)
-    if not os.getenv("TELEGRAM_API_ID", "").strip() or not os.getenv("TELEGRAM_API_HASH", "").strip():
-        raise SystemExit("Set TELEGRAM_API_ID and TELEGRAM_API_HASH for the Local Telegram Bot API server.")
     if not os.getenv("TELEGRAM_BOT_TOKEN", "").strip():
         raise SystemExit("Set TELEGRAM_BOT_TOKEN.")
 
     os.makedirs("/tmp/telegram-api", exist_ok=True)
-    api = subprocess.Popen([
-        "telegram-bot-api", "--local", "--http-ip-address=127.0.0.1",
-        "--http-port=8081", "--dir=/tmp/telegram-api", "--verbosity=0",
-    ])
+    api = subprocess.Popen(build_api_command())
     children.append(api)
     try:
         deadline = time.monotonic() + 90
