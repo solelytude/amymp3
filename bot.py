@@ -97,8 +97,12 @@ async def cb(u,ctx):
     q=u.callback_query; k=key(u)
     if not allowed(k): return await q.answer("Access denied",show_alert=True)
     await q.answer(); d=q.data
-    if d=="close": return await q.delete_message()
-    if d=="back": return await q.edit_message_text("AnyMP3 Options",reply_markup=options_keyboard(k))
+    if d=="close":
+        editing.pop(k,None)
+        return await q.delete_message()
+    if d=="back":
+        editing.pop(k,None)
+        return await q.edit_message_text("AnyMP3 Options",reply_markup=options_keyboard(k))
     if d=="help": return await q.edit_message_text("Send files, wait for the batch menu, then choose a format. /again <output ID> reuses the source. Duration accepts start-end (seconds or HH:MM:SS).",reply_markup=keyboard([[("⬅ Back","back")]]))
     if d=="modes": return await q.edit_message_text("Encoding mode",reply_markup=keyboard([[(("✓ " if mode(k)==m else "")+m.upper(),"mode:"+m) for m in MODES],[("⬅ Back","back")]]))
     if d.startswith("mode:"):
