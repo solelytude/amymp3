@@ -91,9 +91,12 @@ def menu(k, token, cut=False):
 
 def options_keyboard(k):
     return keyboard([
-        [("Encoding Mode", "opt:modes")],
+        [("Custom Level", "opt:custom")],
         [("Levels Editor", "opt:editor")],
+        [("Encoding Mode", "opt:modes")],
+        [("Captions Types", "opt:captions")],
         [("Clean Storage", "opt:clean")],
+        [("Delete Files", "opt:deletefiles")],
         [("Help", "opt:help"), ("❌ Close", "opt:close")],
     ])
 
@@ -178,7 +181,11 @@ async def process(k, ctx, files, selected_mode, level, cut, status_message):
                                         upload = InputFile(stream, filename=output_name)
                                         upload.mimetype = "application/octet-stream"
                                         sent = await ctx.bot.send_document(
-                                            chat_id=k[0], document=upload, caption=item.get("caption"),
+                                            chat_id=k[0], document=upload,
+                                            caption=(None if caption_type == "none" else
+                                                     (f"{output_name}\nMode: {selected_mode.upper()} · Level: {level}\n"
+                                                      f"Duration: {output_duration:.2f}s · Size: {destination.stat().st_size / 1048576:.2f} MB")
+                                                     if caption_type == "specs" else item.get("caption")),
                                             read_timeout=600, write_timeout=600,
                                             connect_timeout=60, pool_timeout=60)
                                     break
@@ -188,8 +195,11 @@ async def process(k, ctx, files, selected_mode, level, cut, status_message):
                                     await asyncio.sleep(2 ** (attempt + 1))
                             try:
                                 store.put(["original", *k, sent.message_id], item)
+                                outputs = store.get(["outputs", *k], [])
+                                outputs.append(sent.message_id)
+                                store.put(["outputs", *k], outputs[-100:])
                             except Exception:
-                                logger.exception("Could not persist /again source mapping for output %s", sent.message_id)
+                                logger.exception("Could not persist output history for message %s", sent.message_id)
                             successes += 1
                             results.append(
                                 f"OK {item['name']} · {item['size'] / 1048576:.2f} MB"
@@ -256,6 +266,14 @@ async def cancel(update, ctx):
     await update.effective_message.reply_text("❌ Cancelled pending selection or processing.")
 
 
+async def help_command(update, ctx):
+    if allowed(key(update)):
+        await update.effective_message.reply_text(
+            "AnyMP3 Help\nSend audio files and select an encoding mode and level. "
+            "Use /options for profiles, captions and storage. /cancel stops pending work. "
+            "/again <output message ID> reuses the source.")
+
+
 async def options(update, ctx):
     k = key(update)
     if allowed(k):
@@ -310,6 +328,49 @@ async def callback(update, ctx):
             return
         store.put(["mode", *k], selected)
         return await query.edit_message_text("Encoding mode saved.",
+                                              reply_markup=options_keyboard(k))
+    if data == "opt:custom":
+        editing[k] = ("custom", mode(k))
+        return await query.edit_message_text(
+            f"Send a custom numeric {mode(k).upper()} level. /cancel exits.",
+            reply_markup=keyboard([[("❌ Cancel", "opt:back")]]))
+    if data == "opt:captions":
+        current = store.get(["caption_type", *k], "original")
+        choices = [("original", "Original Caption"), ("specs", "File Specs"),
+                   ("none", "No Caption")]
+        return await query.edit_message_text(
+            "Captions Types — choose output caption:",
+            reply_markup=keyboard([[("✓ " if current == value else "") + label,
+                                    f"captiontype:{value}"] for value, label in choices]
+                                  + [[("⬅ Back", "opt:back")]]))
+    if data.startswith("captiontype:"):
+        value = data.split(":", 1)[1]
+        if value not in {"original", "specs", "none"}:
+            return
+        store.put(["caption_type", *k], value)
+        return await query.edit_message_text("Caption type saved.",
+                                              reply_markup=options_keyboard(k))
+    if data == "opt:deletefiles":
+        outputs = store.get(["outputs", *k], [])
+        return await query.edit_message_text(
+            f"Delete Files — {len(outputs)} output message(s) are tracked.",
+            reply_markup=keyboard([[("Last 5", "delete:5"), ("Last 10", "delete:10")],
+                                   [("Last 20", "delete:20"), ("Last 50", "delete:50")],
+                                   [("All", "delete:all")], [("⬅ Back", "opt:back")]]))
+    if data.startswith("delete:"):
+        count_value = data.split(":", 1)[1]
+        outputs = store.get(["outputs", *k], [])
+        count = len(outputs) if count_value == "all" else min(len(outputs), int(count_value))
+        targets = outputs[-count:] if count else []
+        deleted = 0
+        for message_id in targets:
+            try:
+                await ctx.bot.delete_message(chat_id=k[0], message_id=message_id)
+                deleted += 1
+            except TelegramError:
+                pass
+        store.put(["outputs", *k], outputs[:-count] if count else outputs)
+        return await query.edit_message_text(f"Deleted {deleted}/{count} output message(s).",
                                               reply_markup=options_keyboard(k))
     if data == "opt:editor":
         rows = []
@@ -378,6 +439,17 @@ async def text_handler(update, ctx):
     state = editing[k]
     value = (update.effective_message.text or "").strip()
     try:
+        if state[0] == "custom":
+            selected_mode = state[1]
+            number = validate(selected_mode, value)
+            levels = list(values(k, selected_mode))
+            if number not in levels:
+                levels.append(number)
+                store.put(["levels", *k, selected_mode], levels)
+            editing.pop(k, None)
+            return await update.effective_message.reply_text(
+                f"Custom {selected_mode.upper()} level {number} saved.",
+                reply_markup=options_keyboard(k))
         if state[0] == "level":
             _, selected_mode, index = state
             number = validate(selected_mode, value)
@@ -414,6 +486,7 @@ async def post_init(application):
     commands = [
         BotCommand("start", "Start AnyMP3"),
         BotCommand("options", "Encoding settings"),
+        BotCommand("help", "Usage and commands"),
         BotCommand("again", "Re-encode using a source"),
         BotCommand("cancel", "Cancel current operation"),
     ]
@@ -439,6 +512,7 @@ def main():
     app = build_application()
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("options", options))
+    app.add_handler(CommandHandler("help", help_command))
     app.add_handler(CommandHandler("again", again))
     app.add_handler(CommandHandler("cancel", cancel))
     app.add_handler(CallbackQueryHandler(callback))
