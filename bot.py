@@ -539,7 +539,7 @@ async def text_handler(update, ctx):
         batch["cut"] = (start, end)
         batch["duration_select"] = False
         editing.pop(k, None)
-        status = await update.effective_message.reply_text(f"🔃 Processing 0/{len(batch[\"files\"])} ... /cancel")
+        status = await update.effective_message.reply_text(f"🔃 Processing 0/{len(batch['files'])} ... /cancel")
         files = list(batch["files"])
         batches.pop(k, None)
         task = ctx.application.create_task(process(k, ctx, files, selected_mode, int(raw_level), (start, end), status))
