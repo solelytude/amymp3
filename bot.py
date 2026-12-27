@@ -152,7 +152,10 @@ async def process(k, ctx, files, selected_mode, level, cut, status_message):
             for index, item in enumerate(files, 1):
                 try:
                     if status_message:
-                        await status_message.edit_text(f"Processing… {index}/{total}")
+                        try:
+                            await status_message.edit_text(f"Processing… {index}/{total}")
+                        except TelegramError:
+                            logger.warning("Could not update batch progress message.")
                     await wait_for_disk(item["size"])
                     source_path, cache_hit = await get_cached_telegram_file(
                         ctx.bot, item["id"], item.get("unique_id"))
@@ -246,9 +249,10 @@ async def cancel(update, ctx):
         return
     batches.pop(k, None)
     editing.pop(k, None)
-    task = processing_tasks.get(k)
-    if task and not task.done():
-        task.cancel()
+    tasks = processing_tasks.get(k, set())
+    for task in tuple(tasks):
+        if not task.done():
+            task.cancel()
     await update.effective_message.reply_text("❌ Cancelled pending selection or processing.")
 
 
@@ -356,10 +360,14 @@ async def callback(update, ctx):
         task = ctx.application.create_task(
             process(k, ctx, files, selected_mode,
                     int(raw_level) if raw_level.isdigit() else 0, cut, query.message))
-        processing_tasks[k] = task
+        tasks = processing_tasks.setdefault(k, set())
+        tasks.add(task)
         def clear_task(done):
-            if processing_tasks.get(k) is done:
-                processing_tasks.pop(k, None)
+            current = processing_tasks.get(k)
+            if current is not None:
+                current.discard(done)
+                if not current:
+                    processing_tasks.pop(k, None)
         task.add_done_callback(clear_task)
 
 
