@@ -21,34 +21,52 @@ async def probe(path):
     return duration
 
 def copy_tags(src, dest, mode):
-    # Mutagen preserves native ID3 frames (including APIC, TXXX and lyrics).
+    # Native tags are retained where the destination format supports them.
     from mutagen import File
-    from mutagen.id3 import ID3, ID3NoHeaderError
-    from mutagen.easyid3 import EasyID3
+    from mutagen.id3 import ID3, ID3NoHeaderError, APIC
+    from mutagen.mp4 import MP4, MP4Cover
+    from mutagen.oggopus import OggOpus
+    import base64
     source = File(src)
     if source is None or not source.tags: return
     if mode in ("abr","vbr","cbr"):
         try:
             tags = ID3(src)
         except ID3NoHeaderError:
-            tags = ID3()
-            # Translate common Vorbis/MP4 fields through ffmpeg's ID3 mapping.
             try: tags = ID3(dest)
-            except ID3NoHeaderError: pass
+            except ID3NoHeaderError: tags = ID3()
+            if isinstance(source, MP4):
+                for i, cover in enumerate(source.tags.get("covr", [])):
+                    mime = "image/png" if cover.imageformat == MP4Cover.FORMAT_PNG else "image/jpeg"
+                    tags.add(APIC(encoding=3,mime=mime,type=3,desc=str(i),data=bytes(cover)))
+            elif isinstance(source, OggOpus):
+                from mutagen.flac import Picture
+                for i, encoded in enumerate(source.tags.get("metadata_block_picture", [])):
+                    try:
+                        pic = Picture(base64.b64decode(encoded))
+                        tags.add(APIC(encoding=3,mime=pic.mime,type=pic.type,desc=str(i),data=pic.data))
+                    except (ValueError, TypeError): pass
         tags.save(dest, v2_version=3)
     elif mode == "m4a":
-        from mutagen.mp4 import MP4
+        target = MP4(dest)
         if isinstance(source, MP4):
-            target = MP4(dest)
             target.tags = source.tags
-            target.save()
+        elif isinstance(source.tags, ID3):
+            covers = source.tags.getall("APIC")
+            if covers:
+                target.tags["covr"] = [MP4Cover(x.data, imageformat=MP4Cover.FORMAT_PNG if x.mime=="image/png" else MP4Cover.FORMAT_JPEG) for x in covers]
+        target.save()
     elif mode == "opus":
-        from mutagen.oggopus import OggOpus
+        target = OggOpus(dest)
         if isinstance(source, OggOpus):
-            target = OggOpus(dest)
             target.tags.clear()
             target.tags.update(source.tags)
-            target.save()
+        elif isinstance(source.tags, ID3):
+            from mutagen.flac import Picture
+            for cover in source.tags.getall("APIC"):
+                pic = Picture(); pic.type=cover.type; pic.mime=cover.mime; pic.data=cover.data
+                target.tags.setdefault("metadata_block_picture", []).append(base64.b64encode(pic.write()).decode("ascii"))
+        target.save()
 
 async def convert(src, dest, mode, level=None, start=None, end=None):
     src, dest = Path(src), Path(dest)
