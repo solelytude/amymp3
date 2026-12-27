@@ -146,7 +146,7 @@ async def wait_for_disk(file_size, protected=()):
         raise OSError("Insufficient managed disk space after cache cleanup")
 
 
-async def process(k, ctx, files, selected_mode, level, cut, status_message):
+async def _process_batch_locked(k, ctx, files, selected_mode, level, cut, status_message):
     successes = 0
     results = []
     total = len(files)
@@ -233,6 +233,19 @@ async def process(k, ctx, files, selected_mode, level, cut, status_message):
     for offset in range(0, len(results), 5):
         await ctx.bot.send_message(k[0], "\n".join(results[offset:offset + 5]))
     await ctx.bot.send_message(k[0], f"Success {successes}/{total}")
+
+
+async def process(k, ctx, files, selected_mode, level, cut, status_message):
+    # The outer finally also runs when cancellation happens while waiting for the
+    # single-worker semaphore, so no Processing… message can be stranded.
+    try:
+        await _process_batch_locked(k, ctx, files, selected_mode, level, cut, status_message)
+    finally:
+        if status_message:
+            try:
+                await status_message.delete()
+            except TelegramError:
+                pass
 
 
 async def again(update, ctx):
@@ -406,6 +419,7 @@ async def callback(update, ctx):
         return await query.edit_message_text("Batch expired.")
     if parts[0] == "cancel":
         batches.pop(k, None)
+        editing.pop(k, None)
         return await query.delete_message()
     if parts[0] == "duration":
         editing[k] = ("duration", batch["token"])
