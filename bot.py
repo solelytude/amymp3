@@ -314,7 +314,7 @@ async def reason(update, ctx):
         return await update.effective_message.reply_text("No failed files in the last batch.")
     lines = ["Failure reasons:"]
     for f in failures:
-        lines.append(f"{f['name']} — {f['kind']}\n{FAILURES.get(f['kind'], FAILURES['OTHER'])}\n{f['detail']}")
+        lines.append(f"{f['name']} — {f['kind']}\n{FAILURES.get(f['kind'], FAILURES['OTHER'])}")
     await update.effective_message.reply_text("\n\n".join(lines)[:4096])
 
 
