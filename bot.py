@@ -6,12 +6,26 @@ from profiles import DEFAULTS, validate
 from encoder import convert, probe
 from storage import Store
 
-logging.basicConfig(level=logging.INFO)
+logging.basicConfig(level=getattr(logging, os.getenv("LOG_LEVEL", "INFO").upper(), logging.INFO))
 store = None
 batches, active, editing = {}, {}, {}
 lock = asyncio.Semaphore(1)
 DEBOUNCE = 2.5
 MODES = ("abr","vbr","cbr")
+
+
+def build_application():
+    """Use the self-hosted Local Bot API for both API calls and file transfers."""
+    base = os.getenv("TELEGRAM_BOT_API_BASE_URL", "http://127.0.0.1:8081").rstrip("/")
+    return (
+        Application.builder()
+        .token(os.environ["TELEGRAM_BOT_TOKEN"])
+        .base_url(f"{base}/bot")
+        .base_file_url(f"{base}/file/bot")
+        .local_mode(True)
+        .build()
+    )
+
 
 def keyboard(rows): return K([[B(label, callback_data=data) for label,data in row] for row in rows])
 def key(u): return (u.effective_chat.id,u.effective_user.id)
@@ -104,7 +118,7 @@ async def cb(u,ctx):
         editing.pop(k,None)
         return await q.edit_message_text("AnyMP3 Options",reply_markup=options_keyboard(k))
     if d=="help": return await q.edit_message_text("Send files, wait for the batch menu, then choose a format. /again <output ID> reuses the source. Duration accepts start-end (seconds or HH:MM:SS).",reply_markup=keyboard([[("⬅ Back","back")]]))
-    if d=="modes": return await q.edit_message_text("Encoding mode",reply_markup=keyboard([[(("✓ " if mode(k)==m else "")+m.upper(),"mode:"+m) for m in MODES],[("⬅ Back","back")]]))
+    if d=="modes": return await q.edit_message_text("Encoding mode",reply_markup=keyboard([[(( "✓ " if mode(k)==m else "")+m.upper(),"mode:"+m) for m in MODES],[("⬅ Back","back")]]))
     if d.startswith("mode:"):
         store.put(["mode",*k],d.split(":")[1])
         return await q.edit_message_text("Mode saved.",reply_markup=options_keyboard(k))
@@ -150,7 +164,7 @@ async def start(u,ctx):
 def main():
     global store
     store=Store()
-    app=Application.builder().token(os.environ["TELEGRAM_BOT_TOKEN"]).build()
+    app=build_application()
     for cmd,fn in [("start",start),("options",options),("again",again)]: app.add_handler(CommandHandler(cmd,fn))
     app.add_handler(CallbackQueryHandler(cb))
     app.add_handler(MessageHandler(filters.Document.ALL|filters.AUDIO|filters.VIDEO|filters.VOICE|filters.VIDEO_NOTE,receive))
