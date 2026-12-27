@@ -11,7 +11,7 @@ from telegram import (
     BotCommand, InlineKeyboardButton as B, InlineKeyboardMarkup as K,
     InputFile, MenuButtonCommands,
 )
-from telegram.error import TelegramError
+from telegram.error import NetworkError, RetryAfter, TelegramError, TimedOut
 from telegram.request import HTTPXRequest
 from telegram.ext import (
     Application, CallbackQueryHandler, CommandHandler, MessageHandler, filters,
@@ -168,14 +168,25 @@ async def process(k, ctx, files, selected_mode, level, cut, status_message):
                                 *(cut or (None, None)))
                             if not destination.exists() or destination.stat().st_size == 0:
                                 raise RuntimeError("Encoder produced no output file")
-                            with destination.open("rb") as stream:
-                                upload = InputFile(stream, filename=output_name)
-                                upload.mimetype = "application/octet-stream"
-                                sent = await ctx.bot.send_document(
-                                    chat_id=k[0], document=upload, caption=item.get("caption"),
-                                    read_timeout=600, write_timeout=600,
-                                    connect_timeout=60, pool_timeout=60)
-                            store.put(["original", *k, sent.message_id], item)
+                            sent = None
+                            for attempt in range(3):
+                                try:
+                                    with destination.open("rb") as stream:
+                                        upload = InputFile(stream, filename=output_name)
+                                        upload.mimetype = "application/octet-stream"
+                                        sent = await ctx.bot.send_document(
+                                            chat_id=k[0], document=upload, caption=item.get("caption"),
+                                            read_timeout=600, write_timeout=600,
+                                            connect_timeout=60, pool_timeout=60)
+                                    break
+                                except (NetworkError, TimedOut, RetryAfter):
+                                    if attempt == 2:
+                                        raise
+                                    await asyncio.sleep(2 ** (attempt + 1))
+                            try:
+                                store.put(["original", *k, sent.message_id], item)
+                            except Exception:
+                                logger.exception("Could not persist /again source mapping for output %s", sent.message_id)
                             successes += 1
                             results.append(
                                 f"OK {item['name']} · {item['size'] / 1048576:.2f} MB"
