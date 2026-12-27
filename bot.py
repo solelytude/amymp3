@@ -1,173 +1,542 @@
-import asyncio, logging, os, re, tempfile, time, uuid
+import asyncio
+import logging
+import os
+import re
+import tempfile
+import time
+import uuid
 from pathlib import Path
-from telegram import InlineKeyboardButton as B, InlineKeyboardMarkup as K, InputFile
-from telegram.ext import Application, CommandHandler, CallbackQueryHandler, MessageHandler, filters
-from profiles import DEFAULTS, validate
-from encoder import convert, probe
-from storage import Store
 
-logging.basicConfig(level=getattr(logging, os.getenv("LOG_LEVEL", "INFO").upper(), logging.INFO))
+from telegram import (
+    BotCommand, InlineKeyboardButton as B, InlineKeyboardMarkup as K,
+    InputFile, MenuButtonCommands,
+)
+from telegram.error import NetworkError, RetryAfter, TelegramError, TimedOut
+from telegram.request import HTTPXRequest
+from telegram.ext import (
+    Application, CallbackQueryHandler, CommandHandler, MessageHandler, filters,
+)
+
+from profiles import DEFAULTS, validate
+from encoder import convert
+from storage import Store
+from file_cache import (
+    CACHE_DIR, ACTIVE_PATHS, clean_storage, cleanup_expired_cache,
+    disk_wait_seconds, get_cached_telegram_file, managed_storage_usage,
+    storage_budget_bytes,
+)
+
+logging.basicConfig(level=getattr(logging, os.getenv("LOG_LEVEL", "INFO").upper()),
+                    format="%(asctime)s | %(levelname)s | %(message)s")
+logger = logging.getLogger("anymp3")
 store = None
 batches, active, editing = {}, {}, {}
+processing_tasks = {}
 lock = asyncio.Semaphore(1)
 DEBOUNCE = 2.5
-MODES = ("abr","vbr","cbr")
+MODES = ("abr", "vbr", "cbr")
+DATA_DIR = Path(os.getenv("DATA_DIR", "data"))
 
 
 def build_application():
-    """Use the self-hosted Local Bot API for both API calls and file transfers."""
+    """Route Bot API and file transfers through the local server with long I/O timeouts."""
     base = os.getenv("TELEGRAM_BOT_API_BASE_URL", "http://127.0.0.1:8081").rstrip("/")
+    token = os.environ["TELEGRAM_BOT_TOKEN"]
+    request = HTTPXRequest(connection_pool_size=16, connect_timeout=30,
+                           read_timeout=600, write_timeout=600, pool_timeout=60)
+    updates = HTTPXRequest(connection_pool_size=4, connect_timeout=15,
+                           read_timeout=40, write_timeout=30, pool_timeout=15)
     return (
-        Application.builder()
-        .token(os.environ["TELEGRAM_BOT_TOKEN"])
-        .base_url(f"{base}/bot")
-        .base_file_url(f"{base}/file/bot")
-        .local_mode(True)
-        .build()
+        Application.builder().token(token)
+        .base_url(f"{base}/bot").base_file_url(f"{base}/file/bot")
+        .local_mode(True).request(request).get_updates_request(updates)
+        .post_init(post_init).build()
     )
 
 
-def keyboard(rows): return K([[B(label, callback_data=data) for label,data in row] for row in rows])
-def key(u): return (u.effective_chat.id,u.effective_user.id)
+def keyboard(rows):
+    return K([[B(label, callback_data=data) for label, data in row] for row in rows])
+
+
+def key(update):
+    return (update.effective_chat.id, update.effective_user.id)
+
+
 def allowed(k):
-    ids = {int(x) for x in os.getenv("ALLOWED_USER_IDS","").split(",") if x.strip().isdigit()}
+    ids = {int(x) for x in os.getenv("ALLOWED_USER_IDS", "").split(",")
+           if x.strip().isdigit()}
     return not ids or k[1] in ids
-def mode(k): return store.get(["mode",*k],"abr")
-def values(k,m): return store.get(["levels",*k,m],DEFAULTS[m])
-def menu(k,token,cut=False):
-    m=mode(k); vals=values(k,m)
-    rows=[[(str(v),f"pick:{token}:{m}:{v}") for v in vals[i:i+3]] for i in range(0,len(vals),3)]
-    rows.append([("🎙 Opus",f"pick:{token}:opus:0"),("🎵 M4A",f"pick:{token}:m4a:0")])
-    if not cut: rows.append([("✂️ Duration",f"duration:{token}")])
-    rows.append([("❌ Cancel",f"cancel:{token}")])
+
+
+def mode(k):
+    return store.get(["mode", *k], "abr")
+
+
+def values(k, selected_mode):
+    return store.get(["levels", *k, selected_mode], DEFAULTS[selected_mode])
+
+
+def menu(k, token, cut=False):
+    selected_mode = mode(k)
+    vals = values(k, selected_mode)
+    rows = [[(str(v), f"pick:{token}:{selected_mode}:{v}")
+             for v in vals[i:i + 3]] for i in range(0, len(vals), 3)]
+    rows.append([("🎙 Opus", f"pick:{token}:opus:0"),
+                 ("🔉 AAC", f"pick:{token}:m4a:0")])
+    if not cut:
+        rows.append([("✂️ Duration", f"duration:{token}")])
+    rows.append([("❌ Cancel", f"cancel:{token}")])
     return keyboard(rows)
-async def show(k,ctx,token):
-    await asyncio.sleep(DEBOUNCE)
-    b=batches.get(k)
-    if not b or b["token"]!=token or b.get("shown") or time.monotonic()-b["last"]<DEBOUNCE: return
-    b["shown"]=True
-    files=b["files"]
-    await ctx.bot.send_message(k[0],f"{len(files)} files | {sum(f['size'] for f in files)/1048576:.2f} MB | {mode(k).upper()} — choose level",reply_markup=menu(k,token))
-async def receive(u,ctx):
-    k=key(u); msg=u.effective_message
-    if not allowed(k): return
-    f=msg.document or msg.audio or msg.video or msg.voice or msg.video_note
-    if not f: return
-    if k not in batches or batches[k].get("shown"):
-        batches[k]={"files":[],"token":uuid.uuid4().hex[:12]}
-    name=getattr(f,"file_name",None) or f"media_{msg.message_id}"
-    name=Path(name.replace("\\","/")).name
-    item=dict(id=f.file_id,name=name,size=f.file_size or 0,caption=msg.caption,source=msg.message_id)
-    b=batches[k]; b["files"].append(item); b["last"]=time.monotonic()
-    ctx.application.create_task(show(k,ctx,b["token"]))
-async def process(k,ctx,files,m,v,cut=None):
-    results=[]
-    async with lock:
-        with tempfile.TemporaryDirectory() as td:
-            for i,f in enumerate(files):
-                try:
-                    src=Path(td)/("input_"+str(i)+Path(f["name"]).suffix)
-                    ext={"opus":".opus","m4a":".m4a"}.get(m,".mp3")
-                    name=Path(f["name"]).stem+ext
-                    dest=Path(td)/("output_"+str(i)+ext)
-                    obj=await ctx.bot.get_file(f["id"])
-                    await obj.download_to_drive(src)
-                    a,b=await convert(src,dest,m,v,*(cut or (None,None)))
-                    with dest.open("rb") as stream:
-                        doc=InputFile(stream,filename=name); doc.mimetype="application/octet-stream"
-                        sent=await ctx.bot.send_document(k[0],doc,caption=f["caption"])
-                    store.put(["original",*k,sent.message_id],f)
-                    await ctx.bot.send_message(k[0],f"/again {sent.message_id}")
-                    results.append(f"OK {f['name']} | {f['size']/1048576:.2f} MB | {a:.2f}s → {name} | {dest.stat().st_size/1048576:.2f} MB | {b:.2f}s")
-                except Exception as e:
-                    logging.exception("conversion failed")
-                    results.append(f"FAIL {f['name']}: {str(e)[:160]}")
-    for i in range(0,len(results),5):
-        await ctx.bot.send_message(k[0],"\n".join(results[i:i+5]))
-    await ctx.bot.send_message(k[0],f"Success {sum(x.startswith('OK ') for x in results)}/{len(results)}")
-async def again(u,ctx):
-    k=key(u)
-    if not allowed(k): return
-    mid=ctx.args[0] if ctx.args else (str(u.effective_message.reply_to_message.message_id) if u.effective_message.reply_to_message else "")
-    if not mid.isdigit(): return await u.effective_message.reply_text("Use /again <output message ID>.")
-    f=store.get(["original",*k,int(mid)])
-    if not f: return await u.effective_message.reply_text("Source unavailable; resend original.")
-    b={"files":[f],"last":time.monotonic(),"token":uuid.uuid4().hex[:12]}
-    batches[k]=b
-    await ctx.bot.send_document(k[0],f["id"],caption=f["caption"])
-    ctx.application.create_task(show(k,ctx,b["token"]))
+
+
 def options_keyboard(k):
-    return keyboard([[("Mode: "+mode(k).upper(),"modes")],[("Levels Editor","edit")],[("Help","help"),("❌ Close","close")]])
-async def options(u,ctx):
-    k=key(u)
-    if allowed(k): await u.effective_message.reply_text("AnyMP3 Options",reply_markup=options_keyboard(k))
-def parse_time(s):
-    parts=s.split(":")
-    if len(parts)>3 or not all(re.fullmatch(r"\d+(?:\.\d+)?",p) for p in parts): raise ValueError()
-    n=0
-    for p in parts: n=n*60+float(p)
-    return n
-async def cb(u,ctx):
-    q=u.callback_query; k=key(u)
-    if not allowed(k): return await q.answer("Access denied",show_alert=True)
-    await q.answer(); d=q.data
-    if d=="close":
-        editing.pop(k,None)
-        return await q.delete_message()
-    if d=="back":
-        editing.pop(k,None)
-        return await q.edit_message_text("AnyMP3 Options",reply_markup=options_keyboard(k))
-    if d=="help": return await q.edit_message_text("Send files, wait for the batch menu, then choose a format. /again <output ID> reuses the source. Duration accepts start-end (seconds or HH:MM:SS).",reply_markup=keyboard([[("⬅ Back","back")]]))
-    if d=="modes": return await q.edit_message_text("Encoding mode",reply_markup=keyboard([[(( "✓ " if mode(k)==m else "")+m.upper(),"mode:"+m) for m in MODES],[("⬅ Back","back")]]))
-    if d.startswith("mode:"):
-        store.put(["mode",*k],d.split(":")[1])
-        return await q.edit_message_text("Mode saved.",reply_markup=options_keyboard(k))
-    if d=="edit":
-        m=mode(k); vals=values(k,m)
-        return await q.edit_message_text("Choose level to edit",reply_markup=keyboard([[(str(v),f"edit:{m}:{i}") for i,v in enumerate(vals) if i//3==j] for j in range((len(vals)+2)//3)]+[[("⬅ Back","back")]]))
-    if d.startswith("edit:"):
-        _,m,i=d.split(":"); editing[k]=("level",m,int(i))
-        return await q.edit_message_text("Send the new numeric value.",reply_markup=keyboard([[("❌ Cancel","back")]]))
-    parts=d.split(":")
-    if len(parts)<2: return
-    b=batches.get(k)
-    if not b or b["token"]!=parts[1]: return await q.edit_message_text("Batch expired.")
-    if parts[0]=="cancel":
-        batches.pop(k,None); return await q.delete_message()
-    if parts[0]=="duration":
-        editing[k]=("duration",b["token"])
-        return await q.edit_message_text("Send start-end (seconds or HH:MM:SS), e.g. 10-45.")
-    if parts[0]=="pick":
-        _,token,m,v=parts
-        cut=b.get("cut"); batches.pop(k,None)
-        await q.edit_message_text("Processing…")
-        ctx.application.create_task(process(k,ctx,b["files"],m,int(v),cut))
-async def text(u,ctx):
-    k=key(u)
-    if not allowed(k) or k not in editing: return
-    e=editing[k]; s=u.effective_message.text.strip()
+    return keyboard([
+        [("Custom Level", "opt:custom")],
+        [("Levels Editor", "opt:editor")],
+        [("Encoding Mode", "opt:modes")],
+        [("Captions Types", "opt:captions")],
+        [("Clean Storage", "opt:clean")],
+        [("Delete Files", "opt:deletefiles")],
+        [("Help", "opt:help"), ("❌ Close", "opt:close")],
+    ])
+
+
+async def show(k, ctx, token):
+    await asyncio.sleep(DEBOUNCE)
+    batch = batches.get(k)
+    if (not batch or batch["token"] != token or batch.get("shown")
+            or time.monotonic() - batch["last"] < DEBOUNCE):
+        return
+    batch["shown"] = True
+    files = batch["files"]
+    total = sum(f["size"] for f in files)
+    await ctx.bot.send_message(
+        k[0], f"{len(files)} file(s) · {total / 1048576:.2f} MB · {mode(k).upper()} — choose level",
+        reply_markup=menu(k, token))
+
+
+async def receive_message(update, ctx, message=None):
+    k = key(update)
+    if not allowed(k):
+        return
+    msg = message or update.effective_message
+    media = msg.document or msg.audio or msg.voice or msg.video or msg.video_note
+    if not media:
+        return
+    if k not in batches or batches[k].get("shown"):
+        batches[k] = {"files": [], "token": uuid.uuid4().hex[:12], "last": time.monotonic()}
+    name = getattr(media, "file_name", None) or f"media_{msg.message_id}"
+    name = Path(str(name).replace("\\", "/")).name
+    item = {
+        "id": media.file_id, "unique_id": getattr(media, "file_unique_id", None),
+        "name": name, "size": int(getattr(media, "file_size", 0) or 0),
+        "caption": msg.caption, "source": msg.message_id,
+    }
+    batch = batches[k]
+    batch["files"].append(item)
+    batch["last"] = time.monotonic()
+    ctx.application.create_task(show(k, ctx, batch["token"]))
+
+
+async def wait_for_disk(file_size, protected=()):
+    cleanup_expired_cache()
+    required = 64 * 1024 * 1024 + int(file_size or 0)
+    delay = disk_wait_seconds(required, protected=protected)
+    if delay is None:
+        raise OSError("Insufficient managed disk space after cache cleanup")
+
+
+async def _process_batch_locked(k, ctx, files, selected_mode, level, cut, status_message):
+    successes = 0
+    results = []
+    total = len(files)
+    async with lock:
+        try:
+            for index, item in enumerate(files, 1):
+                try:
+                    if status_message:
+                        try:
+                            await status_message.edit_text(f"Processing… {index}/{total}")
+                        except TelegramError:
+                            logger.warning("Could not update batch progress message.")
+                    await wait_for_disk(item["size"])
+                    source_path, cache_hit = await get_cached_telegram_file(
+                        ctx.bot, item["id"], item.get("unique_id"))
+                    ACTIVE_PATHS.add(source_path)
+                    try:
+                        ext = {"opus": ".opus", "m4a": ".m4a"}.get(selected_mode, ".mp3")
+                        safe_stem = Path(item["name"]).stem or "audio"
+                        output_name = safe_stem + ext
+                        with tempfile.TemporaryDirectory(prefix="anymp3_", dir=DATA_DIR) as td:
+                            destination = Path(td) / ("output" + ext)
+                            elapsed, output_duration = await convert(
+                                source_path, destination, selected_mode, level,
+                                *(cut or (None, None)))
+                            if not destination.exists() or destination.stat().st_size == 0:
+                                raise RuntimeError("Encoder produced no output file")
+                            caption_type = store.get(["caption_type", *k], "original")
+                            sent = None
+                            for attempt in range(3):
+                                try:
+                                    with destination.open("rb") as stream:
+                                        upload = InputFile(stream, filename=output_name)
+                                        upload.mimetype = "application/octet-stream"
+                                        sent = await ctx.bot.send_document(
+                                            chat_id=k[0], document=upload,
+                                            caption=(None if caption_type == "none" else
+                                                     (f"{output_name}\nMode: {selected_mode.upper()} · Level: {level}\n"
+                                                      f"Duration: {output_duration:.2f}s · Size: {destination.stat().st_size / 1048576:.2f} MB")
+                                                     if caption_type == "specs" else item.get("caption")),
+                                            read_timeout=600, write_timeout=600,
+                                            connect_timeout=60, pool_timeout=60)
+                                    break
+                                except (NetworkError, TimedOut, RetryAfter):
+                                    if attempt == 2:
+                                        raise
+                                    await asyncio.sleep(2 ** (attempt + 1))
+                            try:
+                                store.put(["original", *k, sent.message_id], item)
+                                outputs = store.get(["outputs", *k], [])
+                                outputs.append(sent.message_id)
+                                store.put(["outputs", *k], outputs[-100:])
+                            except Exception:
+                                logger.exception("Could not persist output history for message %s", sent.message_id)
+                            successes += 1
+                            results.append(
+                                f"OK {item['name']} · {item['size'] / 1048576:.2f} MB"
+                                f" → {output_name} · {elapsed:.1f}s")
+                    finally:
+                        ACTIVE_PATHS.discard(source_path)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    logger.exception("Processing failed for %s", item["name"])
+                    results.append(f"FAIL {item['name']}: {str(exc)[:180] or type(exc).__name__}")
+                if status_message and index < total:
+                    try:
+                        await status_message.edit_text(f"Processing… {index}/{total} completed")
+                    except TelegramError:
+                        pass
+        except asyncio.CancelledError:
+            if status_message:
+                try:
+                    await status_message.edit_text("❌ Processing cancelled.")
+                except TelegramError:
+                    pass
+            raise
+        finally:
+            if status_message:
+                try:
+                    await status_message.delete()
+                except TelegramError:
+                    pass
+    for offset in range(0, len(results), 5):
+        await ctx.bot.send_message(k[0], "\n".join(results[offset:offset + 5]))
+    await ctx.bot.send_message(k[0], f"Success {successes}/{total}")
+
+
+async def process(k, ctx, files, selected_mode, level, cut, status_message):
+    # The outer finally also runs when cancellation happens while waiting for the
+    # single-worker semaphore, so no Processing… message can be stranded.
     try:
-        if e[0]=="level":
-            _,m,i=e; n=validate(m,s); vals=list(values(k,m)); vals[i]=n
-            store.put(["levels",*k,m],vals); editing.pop(k)
-            return await u.effective_message.reply_text("Level updated.",reply_markup=options_keyboard(k))
-        _,token=e; b=batches.get(k)
-        if not b or b["token"]!=token: editing.pop(k); return await u.effective_message.reply_text("Batch expired.")
-        a,z=map(parse_time,s.split("-"))
-        if a>=z: raise ValueError()
-        b["cut"]=(a,z); editing.pop(k)
-        await u.effective_message.reply_text("Choose format for selected duration.",reply_markup=menu(k,token,True))
-    except (ValueError,TypeError,IndexError):
-        await u.effective_message.reply_text("Invalid value. Try again.")
-async def start(u,ctx):
-    if allowed(key(u)): await u.effective_message.reply_text("Send audio or video files. /options — settings")
-def main():
+        await _process_batch_locked(k, ctx, files, selected_mode, level, cut, status_message)
+    finally:
+        if status_message:
+            try:
+                await status_message.delete()
+            except TelegramError:
+                pass
+
+
+async def again(update, ctx):
+    k = key(update)
+    if not allowed(k):
+        return
+    message = update.effective_message
+    raw_id = ctx.args[0] if ctx.args else (
+        str(message.reply_to_message.message_id) if message.reply_to_message else "")
+    if not raw_id.isdigit():
+        return await message.reply_text("Use /again <output message ID>.")
+    item = store.get(["original", *k, int(raw_id)])
+    if not item:
+        return await message.reply_text("Original source unavailable; send the source file again.")
+    batch = {"files": [item], "last": time.monotonic() - DEBOUNCE,
+             "token": uuid.uuid4().hex[:12]}
+    batches[k] = batch
+    await message.reply_text("Original source restored. Choose an encoding profile.")
+    await show(k, ctx, batch["token"])
+
+
+async def cancel(update, ctx):
+    k = key(update)
+    if not allowed(k):
+        return
+    batches.pop(k, None)
+    editing.pop(k, None)
+    tasks = processing_tasks.get(k, set())
+    for task in tuple(tasks):
+        if not task.done():
+            task.cancel()
+    await update.effective_message.reply_text("❌ Cancelled pending selection or processing.")
+
+
+async def help_command(update, ctx):
+    if allowed(key(update)):
+        await update.effective_message.reply_text(
+            "AnyMP3 Help\nSend audio files and select an encoding mode and level. "
+            "Use /options for profiles, captions and storage. /cancel stops pending work. "
+            "/again <output message ID> reuses the source.")
+
+
+async def options(update, ctx):
+    k = key(update)
+    if allowed(k):
+        await update.effective_message.reply_text("AnyMP3 Options",
+                                                  reply_markup=options_keyboard(k))
+
+
+async def start(update, ctx):
+    if allowed(key(update)):
+        await update.effective_message.reply_text(
+            "Welcome to AnyMP3. Send audio files, then choose an encoding profile.\n"
+            "Use /options for settings, /cancel to stop, and /again to reuse a source.")
+
+
+def parse_time(value):
+    parts = value.split(":")
+    if len(parts) > 3 or not all(re.fullmatch(r"\d+(?:\.\d+)?", p) for p in parts):
+        raise ValueError("Invalid time")
+    seconds = 0.0
+    for part in parts:
+        seconds = seconds * 60 + float(part)
+    return seconds
+
+
+async def callback(update, ctx):
+    query = update.callback_query
+    k = key(update)
+    if not allowed(k):
+        return await query.answer("Access denied", show_alert=True)
+    await query.answer()
+    data = query.data or ""
+
+    if data == "opt:close":
+        editing.pop(k, None)
+        return await query.delete_message()
+    if data == "opt:help":
+        return await query.edit_message_text(
+            "Send audio files and select ABR, VBR, CBR, Opus or AAC. "
+            "/cancel stops the current operation. /again <output message ID> reuses its source.",
+            reply_markup=keyboard([[("⬅ Back", "opt:back")]]))
+    if data == "opt:back":
+        editing.pop(k, None)
+        return await query.edit_message_text("AnyMP3 Options", reply_markup=options_keyboard(k))
+    if data == "opt:modes":
+        return await query.edit_message_text(
+            "Select encoding mode:",
+            reply_markup=keyboard([[(( "✓ " if mode(k) == m else "") + m.upper(), f"mode:{m}")
+                                   for m in MODES], [("⬅ Back", "opt:back")]]))
+    if data.startswith("mode:"):
+        selected = data.split(":", 1)[1]
+        if selected not in MODES:
+            return
+        store.put(["mode", *k], selected)
+        return await query.edit_message_text("Encoding mode saved.",
+                                              reply_markup=options_keyboard(k))
+    if data == "opt:custom":
+        editing[k] = ("custom", mode(k))
+        return await query.edit_message_text(
+            f"Send a custom numeric {mode(k).upper()} level. /cancel exits.",
+            reply_markup=keyboard([[("❌ Cancel", "opt:back")]]))
+    if data == "opt:captions":
+        current = store.get(["caption_type", *k], "original")
+        choices = [("original", "Original Caption"), ("specs", "File Specs"),
+                   ("none", "No Caption")]
+        return await query.edit_message_text(
+            "Captions Types — choose output caption:",
+            reply_markup=keyboard([[("✓ " if current == value else "") + label,
+                                    f"captiontype:{value}"] for value, label in choices]
+                                  + [[("⬅ Back", "opt:back")]]))
+    if data.startswith("captiontype:"):
+        value = data.split(":", 1)[1]
+        if value not in {"original", "specs", "none"}:
+            return
+        store.put(["caption_type", *k], value)
+        return await query.edit_message_text("Caption type saved.",
+                                              reply_markup=options_keyboard(k))
+    if data == "opt:deletefiles":
+        outputs = store.get(["outputs", *k], [])
+        return await query.edit_message_text(
+            f"Delete Files — {len(outputs)} output message(s) are tracked.",
+            reply_markup=keyboard([[("Last 5", "delete:5"), ("Last 10", "delete:10")],
+                                   [("Last 20", "delete:20"), ("Last 50", "delete:50")],
+                                   [("All", "delete:all")], [("⬅ Back", "opt:back")]]))
+    if data.startswith("delete:"):
+        count_value = data.split(":", 1)[1]
+        outputs = store.get(["outputs", *k], [])
+        count = len(outputs) if count_value == "all" else min(len(outputs), int(count_value))
+        targets = outputs[-count:] if count else []
+        deleted = 0
+        for message_id in targets:
+            try:
+                await ctx.bot.delete_message(chat_id=k[0], message_id=message_id)
+                deleted += 1
+            except TelegramError:
+                pass
+        store.put(["outputs", *k], outputs[:-count] if count else outputs)
+        return await query.edit_message_text(f"Deleted {deleted}/{count} output message(s).",
+                                              reply_markup=options_keyboard(k))
+    if data == "opt:editor":
+        rows = []
+        for m in MODES:
+            vals = values(k, m)
+            rows.extend([[(f"{m.upper()} · {v}", f"level:{m}:{i}")]
+                         for i, v in enumerate(vals)])
+        rows.append([("⬅ Back", "opt:back")])
+        return await query.edit_message_text("Choose a level to edit:", reply_markup=keyboard(rows))
+    if data.startswith("level:"):
+        _, selected, index = data.split(":")
+        editing[k] = ("level", selected, int(index))
+        return await query.edit_message_text(
+            f"Send the new numeric value for {selected.upper()}. /cancel exits the editor.",
+            reply_markup=keyboard([[("❌ Cancel", "opt:back")]]))
+    if data == "opt:clean":
+        used, budget = managed_storage_usage(), storage_budget_bytes()
+        return await query.edit_message_text(
+            f"Managed cache: {used / 1048576:.1f} MB / {budget / 1048576:.1f} MB. "
+            "Remove retained source cache? Active files will be protected.",
+            reply_markup=keyboard([[("Yes, clean", "clean:yes"), ("No", "opt:back")]]))
+    if data == "clean:yes":
+        count, freed = clean_storage()
+        return await query.edit_message_text(
+            f"Storage cleaned: {count} cached file(s), {freed / 1048576:.1f} MB freed.")
+
+    parts = data.split(":")
+    if len(parts) < 2:
+        return
+    batch = batches.get(k)
+    if not batch or batch["token"] != parts[1]:
+        return await query.edit_message_text("Batch expired.")
+    if parts[0] == "cancel":
+        batches.pop(k, None)
+        editing.pop(k, None)
+        return await query.delete_message()
+    if parts[0] == "duration":
+        editing[k] = ("duration", batch["token"])
+        return await query.edit_message_text(
+            "Send start-end (seconds or HH:MM:SS), e.g. 10-45. Use /cancel to exit.")
+    if parts[0] == "pick":
+        _, token, selected_mode, raw_level = parts
+        if selected_mode not in (*MODES, "opus", "m4a"):
+            return
+        cut = batch.get("cut")
+        files = list(batch["files"])
+        batches.pop(k, None)
+        await query.edit_message_text(f"Processing… 0/{len(files)}")
+        task = ctx.application.create_task(
+            process(k, ctx, files, selected_mode,
+                    int(raw_level) if raw_level.isdigit() else 0, cut, query.message))
+        tasks = processing_tasks.setdefault(k, set())
+        tasks.add(task)
+        def clear_task(done):
+            current = processing_tasks.get(k)
+            if current is not None:
+                current.discard(done)
+                if not current:
+                    processing_tasks.pop(k, None)
+        task.add_done_callback(clear_task)
+
+
+async def text_handler(update, ctx):
+    k = key(update)
+    if not allowed(k) or k not in editing:
+        return
+    state = editing[k]
+    value = (update.effective_message.text or "").strip()
+    try:
+        if state[0] == "custom":
+            selected_mode = state[1]
+            number = validate(selected_mode, value)
+            levels = list(values(k, selected_mode))
+            if number not in levels:
+                levels.append(number)
+                store.put(["levels", *k, selected_mode], levels)
+            editing.pop(k, None)
+            return await update.effective_message.reply_text(
+                f"Custom {selected_mode.upper()} level {number} saved.",
+                reply_markup=options_keyboard(k))
+        if state[0] == "level":
+            _, selected_mode, index = state
+            number = validate(selected_mode, value)
+            levels = list(values(k, selected_mode))
+            levels[index] = number
+            store.put(["levels", *k, selected_mode], levels)
+            editing.pop(k, None)
+            return await update.effective_message.reply_text(
+                "Level updated.", reply_markup=options_keyboard(k))
+        _, token = state
+        batch = batches.get(k)
+        if not batch or batch["token"] != token:
+            editing.pop(k, None)
+            return await update.effective_message.reply_text("Batch expired.")
+        if value.count("-") != 1:
+            raise ValueError()
+        start_text, end_text = value.split("-", 1)
+        start, end = parse_time(start_text.strip()), parse_time(end_text.strip())
+        if start >= end:
+            raise ValueError()
+        batch["cut"] = (start, end)
+        editing.pop(k, None)
+        await update.effective_message.reply_text(
+            "Choose format for selected duration.", reply_markup=menu(k, token, True))
+    except (ValueError, TypeError, IndexError):
+        await update.effective_message.reply_text("Invalid value. Try again, or use /cancel.")
+
+
+async def post_init(application):
     global store
-    store=Store()
-    app=build_application()
-    for cmd,fn in [("start",start),("options",options),("again",again)]: app.add_handler(CommandHandler(cmd,fn))
-    app.add_handler(CallbackQueryHandler(cb))
-    app.add_handler(MessageHandler(filters.Document.ALL|filters.AUDIO|filters.VIDEO|filters.VOICE|filters.VIDEO_NOTE,receive))
-    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND,text))
-    app.run_polling()
-if __name__=="__main__": main()
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    store = Store()
+    commands = [
+        BotCommand("start", "Start AnyMP3"),
+        BotCommand("options", "Encoding settings"),
+        BotCommand("help", "Usage and commands"),
+        BotCommand("again", "Re-encode using a source"),
+        BotCommand("cancel", "Cancel current operation"),
+    ]
+    await application.bot.set_my_commands(commands)
+    await application.bot.set_chat_menu_button(menu_button=MenuButtonCommands())
+    application.create_task(cache_cleanup_worker())
+
+
+async def cache_cleanup_worker():
+    while True:
+        try:
+            removed = cleanup_expired_cache()
+            if removed:
+                logger.info("Removed %s expired cached source(s)", removed)
+        except Exception:
+            logger.exception("Cache cleanup failed")
+        await asyncio.sleep(10)
+
+
+def main():
+    if not os.getenv("TELEGRAM_BOT_TOKEN", "").strip():
+        raise SystemExit("TELEGRAM_BOT_TOKEN is missing.")
+    app = build_application()
+    app.add_handler(CommandHandler("start", start))
+    app.add_handler(CommandHandler("options", options))
+    app.add_handler(CommandHandler("help", help_command))
+    app.add_handler(CommandHandler("again", again))
+    app.add_handler(CommandHandler("cancel", cancel))
+    app.add_handler(CallbackQueryHandler(callback))
+    app.add_handler(MessageHandler(filters.Document.ALL | filters.AUDIO | filters.VIDEO |
+                                   filters.VOICE | filters.VIDEO_NOTE, receive_message))
+    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, text_handler))
+    app.run_polling(allowed_updates=["message", "callback_query"],
+                    timeout=30, bootstrap_retries=-1, drop_pending_updates=False)
+
+
+if __name__ == "__main__":
+    main()

@@ -16,6 +16,12 @@ class Builder:
         self.calls.append(("base_file_url", value)); return self
     def local_mode(self, value):
         self.calls.append(("local_mode", value)); return self
+    def request(self, value):
+        self.calls.append(("request", value)); return self
+    def get_updates_request(self, value):
+        self.calls.append(("get_updates_request", value)); return self
+    def post_init(self, value):
+        self.calls.append(("post_init", value)); return self
     def build(self):
         return self
 

@@ -1,16 +1,91 @@
 import asyncio
 import json
+import os
 from pathlib import Path
 from profiles import lame_args
 
-async def run(*args):
+async def run(*args, timeout=None):
     p = await asyncio.create_subprocess_exec(*map(str,args), stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
-    out, err = await p.communicate()
-    if p.returncode: raise RuntimeError(err.decode(errors="replace")[-2000:])
+    limit = float(timeout or os.getenv("ANYMP3_FFMPEG_TIMEOUT_SECONDS", "3600"))
+    try:
+        out, err = await asyncio.wait_for(p.communicate(), timeout=limit)
+    except asyncio.TimeoutError as exc:
+        p.kill()
+        await p.communicate()
+        raise TimeoutError(f"Media process timed out after {limit:.0f} seconds") from exc
+    except asyncio.CancelledError:
+        if p.returncode is None:
+            p.kill()
+        await p.communicate()
+        raise
+    if p.returncode:
+        raise RuntimeError(err.decode(errors="replace")[-2000:])
     return out
 
 async def info(path):
-    return json.loads(await run("ffprobe","-v","error","-show_format","-show_streams","-of","json",path))
+    return json.loads(await run("ffprobe","-v","error","-show_format","-show_streams","-of","json",path, timeout=120))
+
+async def run_mp3_pipeline(src, raw, mode, level, cut):
+    """Stream decoded PCM directly from FFmpeg into LAME without a disk-sized WAV."""
+    read_fd, write_fd = os.pipe()
+    ffmpeg = None
+    lame = None
+    try:
+        ffmpeg = await asyncio.create_subprocess_exec(
+            "ffmpeg", "-v", "error", "-y", "-i", str(src), *cut,
+            "-map", "0:a:0", "-vn", "-c:a", "pcm_s16le", "-f", "wav", "pipe:1",
+            stdout=write_fd, stderr=asyncio.subprocess.PIPE)
+        os.close(write_fd)
+        write_fd = None
+        lame = await asyncio.create_subprocess_exec(
+            "lame", "--silent", *lame_args(mode, level), "-", str(raw),
+            stdin=read_fd, stdout=asyncio.subprocess.DEVNULL,
+            stderr=asyncio.subprocess.PIPE)
+        os.close(read_fd)
+        read_fd = None
+        timeout = float(os.getenv("ANYMP3_FFMPEG_TIMEOUT_SECONDS", "3600"))
+        try:
+            ff_result, lame_result = await asyncio.wait_for(
+                asyncio.gather(ffmpeg.communicate(), lame.communicate()), timeout=timeout)
+        except asyncio.TimeoutError as exc:
+            for process in (ffmpeg, lame):
+                if process and process.returncode is None:
+                    process.kill()
+            await asyncio.gather(
+                *(process.communicate() for process in (ffmpeg, lame) if process),
+                return_exceptions=True)
+            raise TimeoutError(f"Media pipeline timed out after {timeout:.0f} seconds") from exc
+        ff_error = ff_result[1].decode(errors="replace")[-2000:]
+        lame_error = lame_result[1].decode(errors="replace")[-2000:]
+        if ffmpeg.returncode:
+            raise RuntimeError(ff_error or f"FFmpeg decode failed ({ffmpeg.returncode})")
+        if lame.returncode:
+            raise RuntimeError(lame_error or f"LAME encode failed ({lame.returncode})")
+    except asyncio.CancelledError:
+        for process in (ffmpeg, lame):
+            if process and process.returncode is None:
+                process.kill()
+        await asyncio.gather(
+            *(process.communicate() for process in (ffmpeg, lame) if process),
+            return_exceptions=True)
+        raise
+    except Exception:
+        for process in (ffmpeg, lame):
+            if process and process.returncode is None:
+                process.kill()
+        await asyncio.gather(
+            *(process.communicate() for process in (ffmpeg, lame) if process),
+            return_exceptions=True)
+        raise
+    finally:
+        for fd in (read_fd, write_fd):
+            if fd is not None:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+
+
 
 async def probe(path):
     data = await info(path)
@@ -78,12 +153,10 @@ async def convert(src, dest, mode, level=None, start=None, end=None):
         duration = min(end, duration) - start
     cut = []
     if start is not None: cut = ["-ss", str(start), "-t", str(duration)]
-    wav = dest.with_suffix(".tmp.wav")
     raw = dest.with_suffix(".raw.mp3")
     try:
         if mode in ("abr","vbr","cbr"):
-            await run("ffmpeg","-v","error","-y","-i",src,*cut,"-map","0:a:0","-vn","-c:a","pcm_s16le",wav)
-            await run("lame","--silent",*lame_args(mode,level),wav,raw)
+            await run_mp3_pipeline(src, raw, mode, level, cut)
             await run("ffmpeg","-v","error","-y","-i",raw,"-i",src,"-map","0:a:0","-map_metadata","1","-c:a","copy","-id3v2_version","3",dest)
         else:
             codec = {"opus":"libopus","m4a":"aac"}[mode]
@@ -93,5 +166,4 @@ async def convert(src, dest, mode, level=None, start=None, end=None):
         if abs(actual-duration) > 0.25: raise ValueError(f"Duration mismatch: {duration:.3f}s vs {actual:.3f}s")
         return duration, actual
     finally:
-        wav.unlink(missing_ok=True)
         raw.unlink(missing_ok=True)

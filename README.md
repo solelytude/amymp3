@@ -2,10 +2,12 @@
 
 Telegram batch audio converter. Send audio or video files together; after a short quiet period one menu shows the count and total size. Files are processed sequentially. Results are sent as documents with original captions and a per-file duration/size report.
 
-- MP3: LAME 3.100, ABR (default 144), VBR or CBR. Change the mode and edit numeric levels in /options.
+- MP3: LAME 3.100, ABR (default 144), VBR or CBR. Change the mode, add custom levels, and edit numeric levels in /options.
 - Opus and M4A: 192 kbps.
 - Duration: enter a start-end range in seconds or HH:MM:SS, then choose a format.
-- /again <output message ID> reuses its original. References and settings persist in SQLite under DATA_DIR; mount a Railway volume at /app/data for persistence.
+- /again <output message ID> reuses its original. References, caption preferences, and settings persist in SQLite under DATA_DIR; mount a Railway volume at /app/data for persistence.
+- /cancel stops selection, editing, queued batches, or active encoding.
+- /options includes Custom Level, Levels Editor, Encoding Mode, Captions Types, Clean Storage, Delete Files, and Help. Caption modes are Original Caption, File Specs, and No Caption.
 - Native MP3 ID3 tags (including custom frames and artwork) are retained where the output format supports them.
 
 ## Local Telegram Bot API
@@ -23,6 +25,9 @@ Deploy this repository as a Dockerfile service on Railway and set these variable
 - ALLOWED_USER_IDS: optional comma-separated numeric Telegram user IDs. Empty allows everyone.
 - DATA_DIR: defaults to /app/data; mount a Railway volume there if SQLite settings must survive redeploys.
 - TELEGRAM_BOT_API_BASE_URL: optional; defaults to http://127.0.0.1:8081. Do not expose this port publicly.
+- ANYMP3_STORAGE_BUDGET_BYTES: optional managed source-cache budget; defaults to 1 GiB. This is an application cache budget, not Railway's volume quota.
+- ANYMP3_CACHE_TTL_SECONDS: optional source-cache retention; defaults to 600 seconds.
+- ANYMP3_FFMPEG_TIMEOUT_SECONDS: optional media-process timeout; defaults to 3600 seconds.
 
 One-time migration for an existing bot: before the first deployment using the local server, stop the bot and call the cloud Bot API logOut method for this bot token exactly once:
 https://api.telegram.org/bot<TELEGRAM_BOT_TOKEN>/logOut
