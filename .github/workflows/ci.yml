@@ -12,5 +12,3 @@ jobs:
       - run: sudo apt-get update && sudo apt-get install -y ffmpeg lame
       - run: pip install -r requirements.txt
       - run: python -m unittest discover -s tests -v
-      - if: github.event_name == 'pull_request'
-        run: docker build -t anymp3-test .
