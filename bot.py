@@ -222,7 +222,7 @@ async def again(update, ctx):
     item = store.get(["original", *k, int(raw_id)])
     if not item:
         return await message.reply_text("Original source unavailable; send the source file again.")
-    batch = {"files": [item], "last": time.monotonic(),
+    batch = {"files": [item], "last": time.monotonic() - DEBOUNCE,
              "token": uuid.uuid4().hex[:12]}
     batches[k] = batch
     await message.reply_text("Original source restored. Choose an encoding profile.")
