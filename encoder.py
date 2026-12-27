@@ -23,7 +23,7 @@ async def run(*args, timeout=None):
     return out
 
 async def info(path):
-    return json.loads(await run("ffprobe","-v","error","-show_format","-show_streams","-of","json",path))
+    return json.loads(await run("ffprobe","-v","error","-show_format","-show_streams","-of","json",path, timeout=120))
 
 async def probe(path):
     data = await info(path)
