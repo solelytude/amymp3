@@ -69,6 +69,14 @@ async def run_mp3_pipeline(src, raw, mode, level, cut):
             *(process.communicate() for process in (ffmpeg, lame) if process),
             return_exceptions=True)
         raise
+    except Exception:
+        for process in (ffmpeg, lame):
+            if process and process.returncode is None:
+                process.kill()
+        await asyncio.gather(
+            *(process.communicate() for process in (ffmpeg, lame) if process),
+            return_exceptions=True)
+        raise
     finally:
         for fd in (read_fd, write_fd):
             if fd is not None:
