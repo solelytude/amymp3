@@ -22,7 +22,7 @@ Deploy this repository as a Dockerfile service on Railway and set these variable
 - TELEGRAM_API_ID and TELEGRAM_API_HASH: application credentials from https://my.telegram.org/apps. Reuse the credentials already used by AnyMedia; these are not the bot token.
 - ALLOWED_USER_IDS: optional comma-separated numeric Telegram user IDs. Empty allows everyone.
 - DATA_DIR: defaults to /app/data; mount a Railway volume there if SQLite settings must survive redeploys.
-- TELEGRAM_BOT_API_BASE_URL: optional; defaults to http://127.0.0.1:8081. Do not expose this port publicly.
+- TELEGRAM_BOT_API_BASE_URL: optional; defaults to http://127.0.0.1:8081. Do not expose this port publicly.\n- ANYMP3_STORAGE_BUDGET_BYTES: optional managed source-cache budget; defaults to 1 GiB. This is an application cache budget, not Railway's volume quota.\n- ANYMP3_CACHE_TTL_SECONDS: optional source-cache retention; defaults to 600 seconds.\n- ANYMP3_FFMPEG_TIMEOUT_SECONDS: optional media-process timeout; defaults to 3600 seconds.
 
 One-time migration for an existing bot: before the first deployment using the local server, stop the bot and call the cloud Bot API logOut method for this bot token exactly once:
 https://api.telegram.org/bot<TELEGRAM_BOT_TOKEN>/logOut
