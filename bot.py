@@ -174,6 +174,7 @@ async def process(k, ctx, files, selected_mode, level, cut, status_message):
                                 *(cut or (None, None)))
                             if not destination.exists() or destination.stat().st_size == 0:
                                 raise RuntimeError("Encoder produced no output file")
+                            caption_type = store.get(["caption_type", *k], "original")
                             sent = None
                             for attempt in range(3):
                                 try:
