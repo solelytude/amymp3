@@ -73,7 +73,14 @@ def mode(k):
 
 
 def values(k, selected_mode):
-    return store.get(["levels", *k, selected_mode], DEFAULTS[selected_mode])
+    saved = store.get(["levels", *k, selected_mode], DEFAULTS[selected_mode])
+    # Upgrade legacy defaults without overwriting user-customized levels.
+    old = {"abr": [80,140,144,155,185,220,250], "vbr": [1,3,5,7],
+           "m4a": [192], "opus": [192]}
+    if selected_mode in old and saved == old[selected_mode]:
+        saved = list(DEFAULTS[selected_mode])
+        store.put(["levels", *k, selected_mode], saved)
+    return saved
 
 
 def menu(k, token, cut=False):
