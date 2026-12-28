@@ -82,10 +82,11 @@ def menu(k, token, cut=False):
     rows = [[(str(v), f"pick:{token}:{selected_mode}:{v}")
              for v in vals[i:i + 3]] for i in range(0, len(vals), 3)]
     rows.append([("🎙 Opus", f"pick:{token}:opus:{values(k, 'opus')[0]}"),
-                 ("🔉 AAC", f"pick:{token}:m4a:{values(k, 'm4a')[0]}")])
+                 ("🔉 m4a", f"pick:{token}:m4a:{values(k, 'm4a')[0]}")])
     if not cut:
-        rows.append([("✂️ Duration", f"duration:{token}")])
-    rows.append([("❌ Cancel", f"cancel:{token}")])
+        rows.append([("✂️ Duration", f"duration:{token}"), ("❌ Cancel", f"cancel:{token}")])
+    else:
+        rows.append([("❌ Cancel", f"cancel:{token}")])
     return keyboard(rows)
 
 
@@ -95,6 +96,7 @@ def options_keyboard(k):
         [("Encoding Mode", "opt:modes")],
         [("Clean Storage", "opt:clean")],
         [("Delete Files", "opt:deletefiles")],
+        [("Caption Type", "opt:captions")],
         [("Help", "opt:help"), ("❌ Close", "opt:close")],
     ])
 
@@ -186,14 +188,22 @@ async def _process_batch_locked(k, ctx, files, selected_mode, level, cut, status
                         output_name = (Path(item["name"]).stem or "audio") + ext
                         with tempfile.TemporaryDirectory(prefix="anymp3_", dir=DATA_DIR) as td:
                             destination = Path(td) / ("output" + ext)
-                            elapsed, output_duration = await convert(source_path, destination, selected_mode, level, *(cut or (None, None)))
+                            from encoder import measure_convert, specs_caption
+                            elapsed, output_duration, metrics = await measure_convert(source_path, destination, selected_mode, level, *(cut or (None, None)))
                             if not destination.exists() or not destination.stat().st_size:
                                 raise RuntimeError("Encoder produced no output")
                             stage = "UPLOAD"
                             await progress(status_message, "📤 Uploading", item["name"], index, total)
                             caption = f"/again_{item['source']}"
                             original_caption = item.get("caption") or ""
-                            if original_caption:
+                            caption_type = store.get(["caption_type", *k], "original")
+                            parse_mode = None
+                            if caption_type == "specs":
+                                import html
+                                spec = await specs_caption(destination, metrics)
+                                caption = "<code>" + html.escape(spec[:850]) + "</code>\n" + caption
+                                parse_mode = "HTML"
+                            elif original_caption:
                                 caption = original_caption[:1024-len(caption)-1] + "\n" + caption
                             sent = None
                             for attempt in range(3):
@@ -202,7 +212,7 @@ async def _process_batch_locked(k, ctx, files, selected_mode, level, cut, status
                                         upload = InputFile(stream, filename=output_name)
                                         upload.mimetype = "application/octet-stream"
                                         sent = await ctx.bot.send_document(chat_id=k[0], document=upload,
-                                            caption=caption, disable_content_type_detection=True,
+                                            caption=caption, parse_mode=parse_mode, disable_content_type_detection=True,
                                             reply_parameters=ReplyParameters(message_id=item["source"], allow_sending_without_reply=True),
                                             read_timeout=600, write_timeout=600, connect_timeout=60, pool_timeout=60)
                                     break
@@ -409,8 +419,7 @@ async def callback(update, ctx):
             reply_markup=keyboard([[("❌ Cancel", "opt:back")]]))
     if data == "opt:captions":
         current = store.get(["caption_type", *k], "original")
-        choices = [("original", "Original Caption"), ("specs", "File Specs"),
-                   ("none", "No Caption")]
+        choices = [("original", "Original Caption"), ("specs", "File Specs")]
         return await query.edit_message_text(
             "Captions Types — choose output caption:",
             reply_markup=keyboard([[("✓ " if current == value else "") + label,
@@ -418,7 +427,7 @@ async def callback(update, ctx):
                                   + [[("⬅ Back", "opt:back")]]))
     if data.startswith("captiontype:"):
         value = data.split(":", 1)[1]
-        if value not in {"original", "specs", "none"}:
+        if value not in {"original", "specs"}:
             return
         store.put(["caption_type", *k], value)
         return await query.edit_message_text("Caption type saved.",
@@ -436,10 +445,11 @@ async def callback(update, ctx):
             reply_markup=keyboard([[("⬅ Back", "opt:back")]]))
     if data == "opt:editor":
         rows = []
+        buttons = []
         for m in (*MODES, "m4a", "opus"):
             vals = values(k, m)
-            rows.extend([[(f"{m.upper()} · {v}", f"level:{m}:{i}")]
-                         for i, v in enumerate(vals)])
+            buttons.extend((f"{m.upper()} · {v}", f"level:{m}:{i}") for i, v in enumerate(vals))
+        rows.extend([buttons[i:i+2] for i in range(0, len(buttons), 2)])
         rows.append([("⬅ Back", "opt:back")])
         return await query.edit_message_text("Choose a level to edit:", reply_markup=keyboard(rows))
     if data.startswith("level:"):
@@ -478,7 +488,7 @@ async def callback(update, ctx):
             return
         if not batch.get("cut") and batch.get("duration_select"):
             editing[k] = ("duration", token, selected_mode, raw_level)
-            return await query.edit_message_text("Send the time range as text: HH:MM:SS - HH:MM:SS\nExample: 00:20:11 - 00:18:00\n\n00:00:00 - 00:00:00")
+            return await query.edit_message_text("Send the time range as text: HH:MM:SS - HH:MM:SS\nExample: 00:02:11 - 00:03:00\n<code>00:00:00 - 00:00:00</code>", parse_mode="HTML")
         cut = batch.get("cut")
         files = list(batch["files"])
         batches.pop(k, None)
