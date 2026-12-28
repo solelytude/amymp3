@@ -14,7 +14,7 @@ class TestEncoder(unittest.TestCase):
             with tempfile.TemporaryDirectory() as d:
                 src=Path(d)/"in.m4a"
                 await run("ffmpeg","-v","error","-f","lavfi","-i","sine=frequency=440:duration=2","-metadata","title=Example","-y",src)
-                for mode,level,ext in [("abr",144,"mp3"),("vbr",3,"mp3"),("cbr",128,"mp3"),("opus",0,"opus"),("m4a",0,"m4a")]:
+                for mode,level,ext in [("abr",144,"mp3"),("vbr",3,"mp3"),("cbr",128,"mp3"),("opus",20,"opus"),("m4a",144,"m4a")]:
                     a,b=await convert(src,Path(d)/("out."+ext),mode,level)
                     self.assertLessEqual(abs(a-b),0.25)
         asyncio.run(test())

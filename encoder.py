@@ -167,3 +167,71 @@ async def convert(src, dest, mode, level=None, start=None, end=None):
         return duration, actual
     finally:
         raw.unlink(missing_ok=True)
+
+
+async def measure_convert(src, dest, mode, level=None, start=None, end=None):
+    """Measure wall time, CPU utilization (one core = 100%) and sampled RSS."""
+    import resource
+    import time
+    def cpu():
+        a = resource.getrusage(resource.RUSAGE_SELF)
+        b = resource.getrusage(resource.RUSAGE_CHILDREN)
+        return a.ru_utime + a.ru_stime + b.ru_utime + b.ru_stime
+    def rss():
+        # Linux /proc includes live children; sample their resident memory.
+        seen = set()
+        def visit(pid):
+            if pid in seen: return 0
+            seen.add(pid)
+            try:
+                status = Path(f"/proc/{pid}/status").read_text()
+                import re
+                match = re.search(r"^VmRSS:\s+(\d+)", status, re.M)
+                total = int(match.group(1)) if match else 0
+                children = Path(f"/proc/{pid}/task/{pid}/children").read_text().split()
+                return total + sum(visit(int(child)) for child in children)
+            except (OSError, ValueError):
+                return 0
+        return visit(os.getpid())
+    peak = 0
+    async def sample():
+        nonlocal peak
+        while True:
+            peak = max(peak, rss())
+            await asyncio.sleep(0.1)
+    wall, before = time.monotonic(), cpu()
+    sampler = asyncio.create_task(sample())
+    try:
+        result = await convert(src, dest, mode, level, start, end)
+    finally:
+        peak = max(peak, rss())
+        sampler.cancel()
+        try:
+            await sampler
+        except asyncio.CancelledError:
+            pass
+    elapsed = time.monotonic() - wall
+    return *result, {"encoding_time": elapsed, "cpu_avg": 100 * (cpu() - before) / max(elapsed, 0.001), "ram_peak": peak / 1024}
+
+async def specs_caption(path, metrics):
+    data = await info(path)
+    fmt = data.get("format", {})
+    audio = next((s for s in data.get("streams", []) if s.get("codec_type") == "audio"), {})
+    tags = {str(k).lower(): str(v) for k, v in fmt.get("tags", {}).items()}
+    tags.update({str(k).lower(): str(v) for k, v in audio.get("tags", {}).items()})
+    lines = []
+    for key in ("artist", "title", "album", "album_artist", "genre", "date", "track", "comment"):
+        if tags.get(key):
+            lines.append(f"{key.replace('_', ' ').title()}: {tags[key]}")
+    duration = float(audio.get("duration") or fmt.get("duration") or 0)
+    seconds = round(duration)
+    lines.append(f"Duration: {seconds//3600:02}:{seconds//60%60:02}:{seconds%60:02}")
+    bitrate = audio.get("bit_rate") or fmt.get("bit_rate")
+    if bitrate:
+        lines.append(f"Bitrate: {float(bitrate)/1000:.1f} kbps")
+    for key, label in (("codec_name", "Codec"), ("sample_rate", "Sample rate"), ("channels", "Channels")):
+        if audio.get(key): lines.append(f"{label}: {audio[key]}")
+    lines.extend([f"Encoding time: {metrics['encoding_time']:.2f} s",
+                  f"CPU avg: {metrics['cpu_avg']:.1f}%",
+                  f"RAM peak: {metrics['ram_peak']:.1f} MiB"])
+    return "\n".join(lines)
