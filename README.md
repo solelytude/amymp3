@@ -58,3 +58,7 @@ Never commit bot tokens, API hashes, or other credentials.
 ## Persistent storage
 
 The SQLite database is stored under /app/data. Without a mounted Railway volume it may be lost when the container is replaced or redeployed. Attach a volume to /app/data if settings and original-file references must persist.
+
+## Batch controls
+
+Use /again to restore the last batch, or /again_<source message ID> from an output caption to restore one source. /reason explains failures from the last batch. /cancel stops pending processing. Source cache retention defaults to 60 minutes; Clean Storage removes inactive cached sources. Encoded temporary files are removed after upload or failure. Delete Files removes recent tracked bot messages (10, 24, 50 or 100), subject to Telegram deletion limits. Opus and AAC bitrates can be edited in Levels Editor.
