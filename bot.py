@@ -40,6 +40,45 @@ lock = asyncio.Semaphore(1)
 DEBOUNCE = 2.5
 MODES = ("abr", "vbr", "cbr")
 DATA_DIR = Path(os.getenv("DATA_DIR", "data"))
+DEFAULT_ADMIN_ID = 1159022476
+
+
+def parse_ids(value):
+    return {int(x.strip()) for x in (value or "").split(",")
+            if x.strip().isdigit() and int(x.strip()) > 0}
+
+
+def admin_ids():
+    return parse_ids(os.getenv("BOT_ADMIN_IDS", "")) or {DEFAULT_ADMIN_ID}
+
+
+def is_admin(k):
+    return k[1] in admin_ids()
+
+
+def authorized_users():
+    users = store.get(["authorized_users"])
+    if users is None:
+        users = sorted(parse_ids(os.getenv("ALLOWED_USER_IDS", "")) | admin_ids())
+        store.put(["authorized_users"], users)
+    return set(users) | admin_ids()
+
+
+def save_users(users):
+    store.put(["authorized_users"], sorted(users))
+
+
+def users_keyboard():
+    return keyboard([
+        [("➕ Add Users", "users:add"), ("❌ Remove Users", "users:remove")],
+        [("🗒 Users List", "users:list")], [("⬅ Back", "opt:back")],
+    ])
+
+
+def removable_keyboard():
+    rows = [[(str(uid), f"users:remove:{uid}")]
+            for uid in sorted(authorized_users() - admin_ids())]
+    return keyboard(rows + [[("⬅ Back", "users:panel")]])
 
 
 def build_application():
@@ -63,9 +102,7 @@ def key(update):
 
 
 def allowed(k):
-    ids = {int(x) for x in os.getenv("ALLOWED_USER_IDS", "").split(",")
-           if x.strip().isdigit()}
-    return not ids or k[1] in ids
+    return k[1] in authorized_users()
 
 
 def mode(k):
@@ -86,8 +123,9 @@ def values(k, selected_mode):
 def menu(k, token, cut=False):
     selected_mode = mode(k)
     vals = values(k, selected_mode)
+    width = 6 if selected_mode in MODES else 3
     rows = [[(str(v), f"pick:{token}:{selected_mode}:{v}")
-             for v in vals[i:i + 3]] for i in range(0, len(vals), 3)]
+             for v in vals[i:i + width]] for i in range(0, len(vals), width)]
     rows.append([("🎙 Opus", f"pick:{token}:opus:{values(k, 'opus')[0]}"),
                  ("🔉 m4a", f"pick:{token}:m4a:{values(k, 'm4a')[0]}")])
     if not cut:
@@ -98,7 +136,7 @@ def menu(k, token, cut=False):
 
 
 def options_keyboard(k):
-    return keyboard([
+    return keyboard(([[("Manage Users", "users:panel")]] if is_admin(k) else []) + [
         [("Levels Editor", "opt:editor")],
         [("Encoding Mode", "opt:modes")],
         [("Clean Storage", "opt:clean")],
@@ -395,6 +433,43 @@ async def callback(update, ctx):
     await query.answer()
     data = query.data or ""
 
+    if data.startswith("users:"):
+        if not is_admin(k):
+            return
+        parts = data.split(":")
+        action = parts[1] if len(parts) > 1 else ""
+        if action == "panel":
+            editing.pop(k, None)
+            return await query.edit_message_text("User management", reply_markup=users_keyboard())
+        if action == "list":
+            editing.pop(k, None)
+            body = "Authorized users:\n" + "\n".join(
+                f"{uid}{' (admin)' if uid in admin_ids() else ''}" for uid in sorted(authorized_users()))
+            return await query.edit_message_text(body[:4096], reply_markup=users_keyboard())
+        if action == "add":
+            editing[k] = ("user_add",)
+            return await query.edit_message_text("Send the numeric Telegram user ID to add.",
+                reply_markup=keyboard([[("⬅ Back", "users:panel")]]))
+        if action == "remove":
+            editing.pop(k, None)
+            notice = ""
+            if len(parts) == 3 and parts[2].isdigit():
+                uid = int(parts[2])
+                users = authorized_users()
+                if uid in admin_ids():
+                    notice = "Administrators cannot be removed."
+                elif uid in users:
+                    users.remove(uid)
+                    save_users(users)
+                    notice = f"User {uid} removed."
+                else:
+                    notice = "User not found."
+            removable = authorized_users() - admin_ids()
+            body = (notice + "\n\n" if notice else "") + (
+                "Select a user ID to remove:" if removable else "No removable users.")
+            return await query.edit_message_text(body, reply_markup=removable_keyboard())
+        return
+
     if data == "opt:close":
         editing.pop(k, None)
         return await query.delete_message()
@@ -429,8 +504,8 @@ async def callback(update, ctx):
         choices = [("original", "Original Caption"), ("specs", "File Specs")]
         return await query.edit_message_text(
             "Captions Types — choose output caption:",
-            reply_markup=keyboard([[("✓ " if current == value else "") + label,
-                                    f"captiontype:{value}"] for value, label in choices]
+            reply_markup=keyboard([[((("✓ " if current == value else "") + label),
+                                     f"captiontype:{value}")] for value, label in choices]
                                   + [[("⬅ Back", "opt:back")]]))
     if data.startswith("captiontype:"):
         value = data.split(":", 1)[1]
@@ -521,6 +596,19 @@ async def text_handler(update, ctx):
     state = editing[k]
     value = (update.effective_message.text or "").strip()
     try:
+        if state[0] == "user_add":
+            if not is_admin(k):
+                editing.pop(k, None)
+                return
+            if not value.isdigit() or int(value) <= 0:
+                raise ValueError()
+            uid = int(value)
+            users = authorized_users()
+            result = "This user is already authorized." if uid in users else f"User {uid} added."
+            users.add(uid)
+            save_users(users)
+            editing.pop(k, None)
+            return await update.effective_message.reply_text(result, reply_markup=users_keyboard())
         if state[0] == "custom":
             selected_mode = state[1]
             number = validate(selected_mode, value)
@@ -572,6 +660,7 @@ async def post_init(application):
     DATA_DIR.mkdir(parents=True, exist_ok=True)
     CACHE_DIR.mkdir(parents=True, exist_ok=True)
     store = Store()
+    authorized_users()
     delete_files.store = store
     commands = [
         BotCommand("start", "Start AnyMP3"),
