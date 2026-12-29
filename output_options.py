@@ -51,7 +51,9 @@ def resize_cover(data):
         w, h = image.size
         if max(w, h) <= 600:
             return None
-        image.thumbnail((600, 600), Image.Resampling.LANCZOS)
+        scale = 600 / max(w, h)
+        size = (max(1, int(w * scale)), max(1, int(h * scale)))
+        image = image.resize(size, Image.Resampling.LANCZOS)
         if image.mode in ("RGBA", "LA") or "transparency" in image.info:
             rgba = image.convert("RGBA")
             background = Image.new("RGB", rgba.size, "white")
