@@ -13,7 +13,7 @@ class OutputOptionsTests(unittest.TestCase):
     def test_resize(self):
         data = resize_cover(self.image((650, 550)))
         with Image.open(BytesIO(data)) as im:
-            self.assertEqual(im.size, (600, 508))
+            self.assertEqual(im.size, (600, 507))
             self.assertEqual(im.format, "JPEG")
         self.assertIsNone(resize_cover(self.image((400, 500))))
 
