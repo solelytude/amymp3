@@ -18,7 +18,7 @@ class TestEncoder(unittest.TestCase):
                 await run("ffmpeg","-v","error","-f","lavfi","-i","sine=frequency=440:duration=2","-metadata","title=Example","-y",src)
                 # Add a small embedded cover to exercise MP4 -> ID3 artwork transfer.
                 mp4 = MP4(src)
-                mp4.tags["covr"] = [MP4Cover(b"\\xff\\xd8\\xff\\xd9", imageformat=MP4Cover.FORMAT_JPEG)]
+                mp4.tags["covr"] = [MP4Cover(bytes([255, 216, 255, 217]), imageformat=MP4Cover.FORMAT_JPEG)]
                 mp4.save()
                 for mode,level,ext in [("abr",144,"mp3"),("vbr",3,"mp3"),("cbr",128,"mp3"),("opus",20,"opus"),("m4a",144,"m4a")]:
                     output = Path(d)/("out."+ext)
