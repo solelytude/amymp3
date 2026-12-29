@@ -22,6 +22,7 @@ from telegram.ext import (
 )
 
 from profiles import DEFAULTS, validate
+from output_options import output_name
 from encoder import convert
 from storage import Store
 from file_cache import (
@@ -141,6 +142,7 @@ def options_keyboard(k):
         [("Encoding Mode", "opt:modes")],
         [("Clean Storage", "opt:clean")],
         [("Delete Files", "opt:deletefiles")],
+        [("Cover Art", "opt:cover"), ("Output File Name", "opt:filename")],
         [("Caption Type", "opt:captions")],
         [("Help", "opt:help"), ("❌ Close", "opt:close")],
     ])
@@ -230,11 +232,11 @@ async def _process_batch_locked(k, ctx, files, selected_mode, level, cut, status
                         stage = "ENCODING"
                         await progress(status_message, "🗜 Encoding", item["name"], index, total)
                         ext = {"opus": ".opus", "m4a": ".m4a"}.get(selected_mode, ".mp3")
-                        output_name = (Path(item["name"]).stem or "audio") + ext
+                        filename = output_name(source_path, item["name"], ext, store.get(["output_name", *k], "original"))
                         with tempfile.TemporaryDirectory(prefix="anymp3_", dir=DATA_DIR) as td:
                             destination = Path(td) / ("output" + ext)
                             from encoder import measure_convert, specs_caption
-                            elapsed, output_duration, metrics = await measure_convert(source_path, destination, selected_mode, level, *(cut or (None, None)))
+                            elapsed, output_duration, metrics = await measure_convert(source_path, destination, selected_mode, level, *(cut or (None, None)), cover_policy=store.get(["cover_art", *k], "original"))
                             if not destination.exists() or not destination.stat().st_size:
                                 raise RuntimeError("Encoder produced no output")
                             stage = "UPLOAD"
@@ -254,7 +256,7 @@ async def _process_batch_locked(k, ctx, files, selected_mode, level, cut, status
                             for attempt in range(3):
                                 try:
                                     with destination.open("rb") as stream:
-                                        upload = InputFile(stream, filename=output_name)
+                                        upload = InputFile(stream, filename=filename)
                                         upload.mimetype = "application/octet-stream"
                                         sent = await ctx.bot.send_document(chat_id=k[0], document=upload,
                                             caption=caption, parse_mode=parse_mode, disable_content_type_detection=True,
@@ -473,6 +475,24 @@ async def callback(update, ctx):
     if data == "opt:close":
         editing.pop(k, None)
         return await query.delete_message()
+    if data in ("opt:cover", "opt:filename"):
+        kind = data.split(":")[1]
+        keyname = "cover_art" if kind == "cover" else "output_name"
+        choices = ([("original", "Original"), ("600p", "600p"), ("none", "No Cover")]
+                   if kind == "cover" else
+                   [("original", "Original"), ("artist", "Artist - Title"), ("number", "Number - Title")])
+        current = store.get([keyname, *k], "original")
+        return await query.edit_message_text(
+            "Cover Art" if kind == "cover" else "Output File Name",
+            reply_markup=keyboard([[((("✓ " if current == value else "") + label), f"output:{kind}:{value}")]
+                                  for value, label in choices] + [[("⬅ Back", "opt:back")]]))
+    if data.startswith("output:"):
+        _, kind, value = data.split(":")
+        allowed_values = {"cover": {"original", "600p", "none"}, "filename": {"original", "artist", "number"}}
+        if kind not in allowed_values or value not in allowed_values[kind]:
+            return
+        store.put(["cover_art" if kind == "cover" else "output_name", *k], value)
+        return await query.edit_message_text("Output preference saved.", reply_markup=options_keyboard(k))
     if data == "opt:errors":
         return await query.edit_message_text("Errors and Causes:\n\n" + "\n\n".join(f"{k}: {v}" for k, v in FAILURES.items()), reply_markup=keyboard([[("⬅ Back", "opt:help")]]))
     if data == "opt:help":
