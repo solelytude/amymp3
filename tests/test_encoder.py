@@ -2,6 +2,8 @@ import unittest, tempfile, asyncio
 from pathlib import Path
 from profiles import lame_args, validate
 from encoder import run, convert
+from mutagen.mp4 import MP4, MP4Cover
+from mutagen.id3 import ID3, APIC
 
 class TestEncoder(unittest.TestCase):
     def test_profiles(self):
@@ -14,7 +16,19 @@ class TestEncoder(unittest.TestCase):
             with tempfile.TemporaryDirectory() as d:
                 src=Path(d)/"in.m4a"
                 await run("ffmpeg","-v","error","-f","lavfi","-i","sine=frequency=440:duration=2","-metadata","title=Example","-y",src)
+                # Add a small embedded cover to exercise MP4 -> ID3 artwork transfer.
+                mp4 = MP4(src)
+                mp4.tags["covr"] = [MP4Cover(bytes([255, 216, 255, 217]), imageformat=MP4Cover.FORMAT_JPEG)]
+                mp4.save()
                 for mode,level,ext in [("abr",144,"mp3"),("vbr",3,"mp3"),("cbr",128,"mp3"),("opus",20,"opus"),("m4a",144,"m4a")]:
-                    a,b=await convert(src,Path(d)/("out."+ext),mode,level)
+                    output = Path(d)/("out."+ext)
+                    a,b=await convert(src,output,mode,level)
                     self.assertLessEqual(abs(a-b),0.25)
+                    if mode == "abr":
+                        payload = output.read_bytes()[:16384]
+                        self.assertTrue(b"Xing" in payload or b"Info" in payload,
+                                        "MP3 Xing/Info frame was lost during tag transfer")
+                        tags = ID3(output)
+                        self.assertEqual(str(tags.get("TIT2")), "Example")
+                        self.assertTrue(tags.getall("APIC"), "MP4 cover was not transferred")
         asyncio.run(test())
