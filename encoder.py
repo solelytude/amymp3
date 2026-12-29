@@ -220,7 +220,7 @@ def copy_tags(src, dest, mode):
                     base64.b64encode(pic.write()).decode("ascii"))
         target.save()
 
-async def convert(src, dest, mode, level=None, start=None, end=None):
+async def convert(src, dest, mode, level=None, start=None, end=None, cover_policy='original'):
     src, dest = Path(src), Path(dest)
     duration = await probe(src)
     if start is not None or end is not None:
@@ -241,6 +241,8 @@ async def convert(src, dest, mode, level=None, start=None, end=None):
             codec = {"opus":"libopus","m4a":"aac"}[mode]
             await run("ffmpeg","-v","error","-y","-i",src,*cut,"-map","0:a:0","-map_metadata","0","-vn","-c:a",codec,"-b:a",f"{int(level or 192)}k",dest)
         copy_tags(src, dest, mode)
+        from output_options import apply_cover
+        apply_cover(dest, cover_policy)
         actual = await probe(dest)
         if abs(actual-duration) > 0.25: raise ValueError(f"Duration mismatch: {duration:.3f}s vs {actual:.3f}s")
         return duration, actual
@@ -248,7 +250,7 @@ async def convert(src, dest, mode, level=None, start=None, end=None):
         raw.unlink(missing_ok=True)
 
 
-async def measure_convert(src, dest, mode, level=None, start=None, end=None):
+async def measure_convert(src, dest, mode, level=None, start=None, end=None, cover_policy='original'):
     """Measure wall time, CPU utilization (one core = 100%) and sampled RSS."""
     import resource
     import time
@@ -281,7 +283,7 @@ async def measure_convert(src, dest, mode, level=None, start=None, end=None):
     wall, before = time.monotonic(), cpu()
     sampler = asyncio.create_task(sample())
     try:
-        result = await convert(src, dest, mode, level, start, end)
+        result = await convert(src, dest, mode, level, start, end, cover_policy)
     finally:
         peak = max(peak, rss())
         sampler.cancel()
