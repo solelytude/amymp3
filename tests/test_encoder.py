@@ -1,7 +1,7 @@
 import unittest, tempfile, asyncio
 from pathlib import Path
 from profiles import lame_args, validate
-from encoder import run, convert
+from encoder import run, convert, specs_caption, encoding_settings
 from mutagen.mp4 import MP4, MP4Cover
 from mutagen.id3 import ID3, APIC
 
@@ -10,6 +10,8 @@ class TestEncoder(unittest.TestCase):
         self.assertEqual(lame_args("abr",144),["-q","0","--abr","144"])
         self.assertEqual(lame_args("vbr",3),["-q","0","-V","3"])
         self.assertEqual(lame_args("cbr",128),["-q","0","--cbr","-b","128"])
+        self.assertEqual(encoding_settings("abr",144), "-q 0 --abr 144")
+        self.assertEqual(encoding_settings("vbr",4), "-q 0 -V 4")
         with self.assertRaises(ValueError): validate("vbr",10)
     def test_conversion(self):
         async def test():
@@ -31,4 +33,11 @@ class TestEncoder(unittest.TestCase):
                         tags = ID3(output)
                         self.assertEqual(str(tags.get("TIT2")), "Example")
                         self.assertTrue(tags.getall("APIC"), "MP4 cover was not transferred")
+                        caption = await specs_caption(output, {
+                            "encoding_time": 1.0, "cpu_avg": 10.0, "ram_peak": 20.0,
+                            "encoding_settings": encoding_settings("abr", 144),
+                        })
+                        self.assertIn("Encoding settings: -q 0 --abr 144", caption)
+                        self.assertLess(caption.index("Encoding settings:"),
+                                        caption.index("Encoding time:"))
         asyncio.run(test())
