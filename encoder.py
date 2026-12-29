@@ -1,8 +1,12 @@
 import asyncio
 import json
 import os
+import shlex
+import logging
 from pathlib import Path
 from profiles import lame_args
+
+logger = logging.getLogger("anymp3.encoder")
 
 async def run(*args, timeout=None):
     p = await asyncio.create_subprocess_exec(*map(str,args), stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
@@ -31,15 +35,22 @@ async def run_mp3_pipeline(src, raw, mode, level, cut):
     ffmpeg = None
     lame = None
     try:
-        ffmpeg = await asyncio.create_subprocess_exec(
+        ffmpeg_cmd = [
             "ffmpeg", "-v", "error", "-y", "-i", str(src), *cut,
             "-map", "0:a:0", "-vn", "-c:a", "pcm_s16le", "-f", "wav", "pipe:1",
-            stdout=write_fd, stderr=asyncio.subprocess.PIPE)
+        ]
+        logger.info("MP3 decode command: %s", shlex.join(ffmpeg_cmd))
+        ffmpeg = await asyncio.create_subprocess_exec(
+            *ffmpeg_cmd, stdout=write_fd, stderr=asyncio.subprocess.PIPE)
         os.close(write_fd)
         write_fd = None
+        lame_cmd = ["lame", "--silent", *lame_args(mode, level), "-", str(raw)]
+        logger.info(
+            "MP3 encoder parameters: mode=%s level=%s argv=%s",
+            mode, level, shlex.join(lame_cmd),
+        )
         lame = await asyncio.create_subprocess_exec(
-            "lame", "--silent", *lame_args(mode, level), "-", str(raw),
-            stdin=read_fd, stdout=asyncio.subprocess.DEVNULL,
+            *lame_cmd, stdin=read_fd, stdout=asyncio.subprocess.DEVNULL,
             stderr=asyncio.subprocess.PIPE)
         os.close(read_fd)
         read_fd = None
@@ -96,32 +107,79 @@ async def probe(path):
     return duration
 
 def copy_tags(src, dest, mode):
-    # Native tags are retained where the destination format supports them.
+    """Copy container metadata without remuxing the encoded MP3 audio frames."""
     from mutagen import File
-    from mutagen.id3 import ID3, ID3NoHeaderError, APIC
+    from mutagen.id3 import (
+        ID3, APIC, TIT2, TPE1, TPE2, TALB, TCON, TDRC, TRCK, TPOS, COMM,
+    )
     from mutagen.mp4 import MP4, MP4Cover
     from mutagen.oggopus import OggOpus
     import base64
+
     source = File(src)
-    if source is None or not source.tags: return
-    if mode in ("abr","vbr","cbr"):
-        try:
+    if source is None or not source.tags:
+        return
+
+    if mode in ("abr", "vbr", "cbr"):
+        # ID3.save edits only the leading ID3 tag; unlike FFmpeg stream-copy
+        # remuxing, it leaves MPEG frames and LAME/Xing gapless data intact.
+        if isinstance(source.tags, ID3):
             tags = ID3(src)
-        except ID3NoHeaderError:
-            try: tags = ID3(dest)
-            except ID3NoHeaderError: tags = ID3()
+        else:
+            tags = ID3()
+            mapping = {
+                "title": TIT2, "artist": TPE1, "albumartist": TPE2,
+                "album_artist": TPE2, "album": TALB, "genre": TCON,
+                "date": TDRC, "year": TDRC, "tracknumber": TRCK,
+                "track": TRCK, "discnumber": TPOS, "disc": TPOS,
+            }
             if isinstance(source, MP4):
+                values = {
+                    "title": source.tags.get("\\xa9nam"),
+                    "artist": source.tags.get("\\xa9ART"),
+                    "albumartist": source.tags.get("aART"),
+                    "album": source.tags.get("\\xa9alb"),
+                    "genre": source.tags.get("\\xa9gen"),
+                    "date": source.tags.get("\\xa9day"),
+                    "tracknumber": source.tags.get("trkn"),
+                    "discnumber": source.tags.get("disk"),
+                }
+                for key, value in values.items():
+                    if not value:
+                        continue
+                    if key in ("tracknumber", "discnumber"):
+                        number = value[0][0] if isinstance(value[0], tuple) else value[0]
+                        total = value[0][1] if isinstance(value[0], tuple) else 0
+                        text = f"{number}/{total}" if total else str(number)
+                    else:
+                        text = str(value[0] if isinstance(value, list) else value)
+                    tags.add(mapping[key](encoding=3, text=text))
+                comment = source.tags.get("\\xa9cmt")
+                if comment:
+                    tags.add(COMM(encoding=3, lang="eng", desc="",
+                                  text=str(comment[0] if isinstance(comment, list) else comment)))
                 for i, cover in enumerate(source.tags.get("covr", [])):
-                    mime = "image/png" if cover.imageformat == MP4Cover.FORMAT_PNG else "image/jpeg"
-                    tags.add(APIC(encoding=3,mime=mime,type=3,desc=str(i),data=bytes(cover)))
-            elif isinstance(source, OggOpus):
-                from mutagen.flac import Picture
-                for i, encoded in enumerate(source.tags.get("metadata_block_picture", [])):
-                    try:
-                        pic = Picture(base64.b64decode(encoded))
-                        tags.add(APIC(encoding=3,mime=pic.mime,type=pic.type,desc=str(i),data=pic.data))
-                    except (ValueError, TypeError): pass
-        tags.save(dest, v2_version=3)
+                    mime = ("image/png" if cover.imageformat == MP4Cover.FORMAT_PNG
+                            else "image/jpeg")
+                    tags.add(APIC(encoding=3, mime=mime, type=3,
+                                  desc=str(i), data=bytes(cover)))
+            else:
+                # Vorbis/Opus comments use plain text keys.
+                for key, frame in mapping.items():
+                    value = source.tags.get(key)
+                    if value:
+                        tags.add(frame(encoding=3, text=[str(x) for x in value]))
+                if isinstance(source, OggOpus):
+                    from mutagen.flac import Picture
+                    for i, encoded in enumerate(source.tags.get("metadata_block_picture", [])):
+                        try:
+                            pic = Picture(base64.b64decode(encoded))
+                            tags.add(APIC(encoding=3, mime=pic.mime, type=pic.type,
+                                          desc=str(i), data=pic.data))
+                        except (ValueError, TypeError):
+                            logger.warning("Skipping unreadable embedded Opus picture %s", i)
+        if tags:
+            tags.save(dest, v2_version=3)
     elif mode == "m4a":
         target = MP4(dest)
         if isinstance(source, MP4):
@@ -129,7 +187,11 @@ def copy_tags(src, dest, mode):
         elif isinstance(source.tags, ID3):
             covers = source.tags.getall("APIC")
             if covers:
-                target.tags["covr"] = [MP4Cover(x.data, imageformat=MP4Cover.FORMAT_PNG if x.mime=="image/png" else MP4Cover.FORMAT_JPEG) for x in covers]
+                target.tags["covr"] = [
+                    MP4Cover(x.data, imageformat=MP4Cover.FORMAT_PNG
+                             if x.mime == "image/png" else MP4Cover.FORMAT_JPEG)
+                    for x in covers
+                ]
         target.save()
     elif mode == "opus":
         target = OggOpus(dest)
@@ -139,8 +201,12 @@ def copy_tags(src, dest, mode):
         elif isinstance(source.tags, ID3):
             from mutagen.flac import Picture
             for cover in source.tags.getall("APIC"):
-                pic = Picture(); pic.type=cover.type; pic.mime=cover.mime; pic.data=cover.data
-                target.tags.setdefault("metadata_block_picture", []).append(base64.b64encode(pic.write()).decode("ascii"))
+                pic = Picture()
+                pic.type = cover.type
+                pic.mime = cover.mime
+                pic.data = cover.data
+                target.tags.setdefault("metadata_block_picture", []).append(
+                    base64.b64encode(pic.write()).decode("ascii"))
         target.save()
 
 async def convert(src, dest, mode, level=None, start=None, end=None):
@@ -155,9 +221,11 @@ async def convert(src, dest, mode, level=None, start=None, end=None):
     if start is not None: cut = ["-ss", str(start), "-t", str(duration)]
     raw = dest.with_suffix(".raw.mp3")
     try:
-        if mode in ("abr","vbr","cbr"):
+        if mode in ("abr", "vbr", "cbr"):
+            raw.unlink(missing_ok=True)
             await run_mp3_pipeline(src, raw, mode, level, cut)
-            await run("ffmpeg","-v","error","-y","-i",raw,"-i",src,"-map","0:a:0","-map_metadata","1","-c:a","copy","-id3v2_version","3",dest)
+            # Avoid a second FFmpeg remux: it can rewrite/drop Xing/LAME gapless data.
+            raw.replace(dest)
         else:
             codec = {"opus":"libopus","m4a":"aac"}[mode]
             await run("ffmpeg","-v","error","-y","-i",src,*cut,"-map","0:a:0","-map_metadata","0","-vn","-c:a",codec,"-b:a",f"{int(level or 192)}k",dest)
