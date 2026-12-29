@@ -135,12 +135,12 @@ def copy_tags(src, dest, mode):
             }
             if isinstance(source, MP4):
                 values = {
-                    "title": source.tags.get("\\xa9nam"),
-                    "artist": source.tags.get("\\xa9ART"),
+                    "title": source.tags.get("\xa9nam"),
+                    "artist": source.tags.get("\xa9ART"),
                     "albumartist": source.tags.get("aART"),
-                    "album": source.tags.get("\\xa9alb"),
-                    "genre": source.tags.get("\\xa9gen"),
-                    "date": source.tags.get("\\xa9day"),
+                    "album": source.tags.get("\xa9alb"),
+                    "genre": source.tags.get("\xa9gen"),
+                    "date": source.tags.get("\xa9day"),
                     "tracknumber": source.tags.get("trkn"),
                     "discnumber": source.tags.get("disk"),
                 }
@@ -154,7 +154,7 @@ def copy_tags(src, dest, mode):
                     else:
                         text = str(value[0] if isinstance(value, list) else value)
                     tags.add(mapping[key](encoding=3, text=text))
-                comment = source.tags.get("\\xa9cmt")
+                comment = source.tags.get("\xa9cmt")
                 if comment:
                     tags.add(COMM(encoding=3, lang="eng", desc="",
                                   text=str(comment[0] if isinstance(comment, list) else comment)))
