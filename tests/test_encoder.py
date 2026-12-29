@@ -5,9 +5,9 @@ from encoder import run, convert
 
 class TestEncoder(unittest.TestCase):
     def test_profiles(self):
-        self.assertEqual(lame_args("abr",144),["--abr","144"])
-        self.assertEqual(lame_args("vbr",3),["-V","3"])
-        self.assertEqual(lame_args("cbr",128),["--cbr","-b","128"])
+        self.assertEqual(lame_args("abr",144),["-q","0","--abr","144"])
+        self.assertEqual(lame_args("vbr",3),["-q","0","-V","3"])
+        self.assertEqual(lame_args("cbr",128),["-q","0","--cbr","-b","128"])
         with self.assertRaises(ValueError): validate("vbr",10)
     def test_conversion(self):
         async def test():

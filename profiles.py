@@ -7,6 +7,6 @@ def validate(mode, value):
     raise ValueError("Invalid level")
 def lame_args(mode, level):
     n = validate(mode, level)
-    if mode == "vbr": return ["-V", str(n)]
-    if mode == "abr": return ["--abr", str(n)]
-    return ["--cbr", "-b", str(n)]
+    if mode == "vbr": return ["-q", "0", "-V", str(n)]
+    if mode == "abr": return ["-q", "0", "--abr", str(n)]
+    return ["-q", "0", "--cbr", "-b", str(n)]
