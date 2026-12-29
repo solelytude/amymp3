@@ -8,6 +8,17 @@ from profiles import lame_args
 
 logger = logging.getLogger("anymp3.encoder")
 
+
+def encoding_settings(mode, level):
+    """Return the effective codec options used for the selected output profile."""
+    if mode in ("abr", "vbr", "cbr"):
+        return shlex.join(lame_args(mode, level))
+    if mode == "opus":
+        return f"-c:a libopus -b:a {int(level or 192)}k"
+    if mode == "m4a":
+        return f"-c:a aac -b:a {int(level or 192)}k"
+    return "Unknown"
+
 async def run(*args, timeout=None):
     p = await asyncio.create_subprocess_exec(*map(str,args), stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
     limit = float(timeout or os.getenv("ANYMP3_FFMPEG_TIMEOUT_SECONDS", "3600"))
@@ -279,7 +290,7 @@ async def measure_convert(src, dest, mode, level=None, start=None, end=None):
         except asyncio.CancelledError:
             pass
     elapsed = time.monotonic() - wall
-    return *result, {"encoding_time": elapsed, "cpu_avg": 100 * (cpu() - before) / max(elapsed, 0.001), "ram_peak": peak / 1024}
+    return *result, {"encoding_time": elapsed, "cpu_avg": 100 * (cpu() - before) / max(elapsed, 0.001), "ram_peak": peak / 1024, "encoding_settings": encoding_settings(mode, level)}
 
 async def specs_caption(path, metrics):
     data = await info(path)
@@ -299,6 +310,7 @@ async def specs_caption(path, metrics):
         lines.append(f"Bitrate: {float(bitrate)/1000:.1f} kbps")
     for key, label in (("codec_name", "Codec"), ("sample_rate", "Sample rate"), ("channels", "Channels")):
         if audio.get(key): lines.append(f"{label}: {audio[key]}")
+    lines.append(f"Encoding settings: {metrics.get('encoding_settings', 'Unknown')}")
     lines.extend([f"Encoding time: {metrics['encoding_time']:.2f} s",
                   f"CPU avg: {metrics['cpu_avg']:.1f}%",
                   f"RAM peak: {metrics['ram_peak']:.1f} MiB"])
