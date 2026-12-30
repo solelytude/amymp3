@@ -137,15 +137,18 @@ def menu(k, token, cut=False):
 
 
 def options_keyboard(k):
-    return keyboard(([[("Manage Users", "users:panel")]] if is_admin(k) else []) + [
-        [("Levels Editor", "opt:editor")],
-        [("Encoding Mode", "opt:modes")],
-        [("Clean Storage", "opt:clean")],
-        [("Delete Files", "opt:deletefiles")],
+    rows = [
+        [("Levels Editor", "opt:editor"), ("Encoding Mode", "opt:modes")],
+        [("Clean Storage", "opt:clean"), ("Delete Files", "opt:deletefiles")],
         [("Cover Art", "opt:cover"), ("Output File Name", "opt:filename")],
-        [("Caption Type", "opt:captions")],
-        [("Help", "opt:help"), ("❌ Close", "opt:close")],
-    ])
+        [("Caption Type", "opt:captions"), ("Upload Type", "opt:upload")],
+    ]
+    if is_admin(k):
+        rows.append([("Manage Users", "users:panel"), ("Help", "opt:help")])
+    else:
+        rows.append([("Help", "opt:help")])
+    rows.append([("❌ Close", "opt:close")])
+    return keyboard(rows)
 
 
 async def show(k, ctx, token):
@@ -257,11 +260,10 @@ async def _process_batch_locked(k, ctx, files, selected_mode, level, cut, status
                                 try:
                                     with destination.open("rb") as stream:
                                         upload = InputFile(stream, filename=filename)
-                                        upload.mimetype = "application/octet-stream"
-                                        sent = await ctx.bot.send_document(chat_id=k[0], document=upload,
-                                            caption=caption, parse_mode=parse_mode, disable_content_type_detection=True,
-                                            reply_parameters=ReplyParameters(message_id=item["source"], allow_sending_without_reply=True),
-                                            read_timeout=600, write_timeout=600, connect_timeout=60, pool_timeout=60)
+                                        from upload_type import send_output
+                                        sent = await send_output(ctx.bot, k[0], upload, selected_mode,
+                                            store.get(["upload_type", *k], "auto"), caption, parse_mode,
+                                            ReplyParameters(message_id=item["source"], allow_sending_without_reply=True))
                                     break
                                 except (NetworkError, TimedOut, RetryAfter) as exc:
                                     if attempt == 2:
@@ -519,6 +521,20 @@ async def callback(update, ctx):
         return await query.edit_message_text(
             f"Send a custom numeric {mode(k).upper()} level. /cancel exits.",
             reply_markup=keyboard([[("❌ Cancel", "opt:back")]]))
+    if data == "opt:upload":
+        current = store.get(["upload_type", *k], "auto")
+        choices = [("auto", "Auto"), ("document", "Document")]
+        return await query.edit_message_text(
+            "Upload Type — choose how outputs are sent:",
+            reply_markup=keyboard([[((("✓ " if current == value else "") + label),
+                                     f"uploadtype:{value}")] for value, label in choices]
+                                  + [[("⬅ Back", "opt:back")]]))
+    if data.startswith("uploadtype:"):
+        value = data.split(":", 1)[1]
+        if value not in {"auto", "document"}:
+            return
+        store.put(["upload_type", *k], value)
+        return await query.edit_message_text("Upload type saved.", reply_markup=options_keyboard(k))
     if data == "opt:captions":
         current = store.get(["caption_type", *k], "original")
         choices = [("original", "Original Caption"), ("specs", "File Specs")]

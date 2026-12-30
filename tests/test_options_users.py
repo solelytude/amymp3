@@ -41,7 +41,7 @@ class OptionsUsersTests(unittest.TestCase):
     def test_menu_and_caption(self):
         k = (1, 1159022476)
         self.assertEqual(len(bot.menu(k, "abc").inline_keyboard[0]), 6)
-        self.assertEqual(bot.options_keyboard(k).inline_keyboard[0][0].callback_data, "users:panel")
+        self.assertEqual(bot.options_keyboard(k).inline_keyboard[4][0].callback_data, "users:panel")
         self.assertNotIn("users:panel", [b.callback_data for row in bot.options_keyboard((1, 123)).inline_keyboard for b in row])
         query = MagicMock()
         query.answer = AsyncMock()
