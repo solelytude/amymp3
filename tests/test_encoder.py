@@ -2,6 +2,7 @@ import unittest, tempfile, asyncio
 from pathlib import Path
 from profiles import lame_args, validate
 from encoder import run, convert, specs_caption, encoding_settings
+from output_options import telegram_thumbnail
 from mutagen.mp4 import MP4, MP4Cover
 from mutagen.id3 import ID3, APIC
 
@@ -33,6 +34,10 @@ class TestEncoder(unittest.TestCase):
                         tags = ID3(output)
                         self.assertEqual(str(tags.get("TIT2")), "Example")
                         self.assertTrue(tags.getall("APIC"), "MP4 cover was not transferred")
+                        thumb = telegram_thumbnail(output)
+                        self.assertTrue(thumb and thumb[:2] == bytes((255, 216)),
+                                        "MP3 embedded cover was not converted to a JPEG thumbnail")
+                        self.assertLessEqual(len(thumb), 200 * 1024)
                         caption = await specs_caption(output, {
                             "encoding_time": 1.0, "cpu_avg": 10.0, "ram_peak": 20.0,
                             "encoding_settings": encoding_settings("abr", 144),
