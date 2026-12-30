@@ -117,3 +117,42 @@ def apply_cover(path, policy):
     else:
         raise ValueError("Unsupported output format for cover art")
     media.save()
+
+
+def telegram_thumbnail(path):
+    """Return a Telegram-compatible JPEG thumbnail from the output's embedded artwork."""
+    media = File(path)
+    if not media or not media.tags:
+        return None
+    data = None
+    if isinstance(media.tags, ID3):
+        covers = media.tags.getall("APIC")
+        if covers:
+            data = covers[0].data
+    elif isinstance(media, MP4):
+        covers = media.tags.get("covr", [])
+        if covers:
+            data = bytes(covers[0])
+    if not data:
+        return None
+    from PIL import Image, ImageOps
+    try:
+        with Image.open(BytesIO(data)) as image:
+            image = ImageOps.exif_transpose(image)
+            image.thumbnail((320, 320), Image.Resampling.LANCZOS)
+            if image.mode in ("RGBA", "LA") or "transparency" in image.info:
+                rgba = image.convert("RGBA")
+                background = Image.new("RGB", rgba.size, "white")
+                background.paste(rgba, mask=rgba.getchannel("A"))
+                image = background
+            else:
+                image = image.convert("RGB")
+            for quality in (85, 75, 65, 55, 45):
+                out = BytesIO()
+                image.save(out, format="JPEG", quality=quality, optimize=True)
+                payload = out.getvalue()
+                if len(payload) <= 200 * 1024:
+                    return payload
+    except Exception:
+        return None
+    return None
