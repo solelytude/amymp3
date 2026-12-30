@@ -6,6 +6,7 @@ import tempfile
 import time
 import uuid
 from pathlib import Path
+from io import BytesIO
 
 from telegram import (
     ReplyParameters,
@@ -22,7 +23,7 @@ from telegram.ext import (
 )
 
 from profiles import DEFAULTS, validate
-from output_options import output_name
+from output_options import output_name, telegram_thumbnail
 from encoder import convert
 from storage import Store
 from file_cache import (
@@ -248,7 +249,9 @@ async def _process_batch_locked(k, ctx, files, selected_mode, level, cut, status
                             original_caption = item.get("caption") or ""
                             caption_type = store.get(["caption_type", *k], "original")
                             parse_mode = None
-                            if caption_type == "specs":
+                            if caption_type == "none":
+                                caption = None
+                            elif caption_type == "specs":
                                 import html
                                 spec = await specs_caption(destination, metrics)
                                 caption = "<code>" + html.escape(spec[:850]) + "</code>\n" + caption
@@ -261,9 +264,16 @@ async def _process_batch_locked(k, ctx, files, selected_mode, level, cut, status
                                     with destination.open("rb") as stream:
                                         upload = InputFile(stream, filename=filename)
                                         from upload_type import send_output
+                                        upload_type = store.get(["upload_type", *k], "auto")
+                                        thumbnail = None
+                                        if upload_type == "auto" and selected_mode in MODES + ("m4a",):
+                                            cover = telegram_thumbnail(destination)
+                                            if cover:
+                                                thumbnail = InputFile(BytesIO(cover), filename="cover.jpg")
                                         sent = await send_output(ctx.bot, k[0], upload, selected_mode,
-                                            store.get(["upload_type", *k], "auto"), caption, parse_mode,
-                                            ReplyParameters(message_id=item["source"], allow_sending_without_reply=True))
+                                            upload_type, caption, parse_mode,
+                                            ReplyParameters(message_id=item["source"], allow_sending_without_reply=True),
+                                            thumbnail=thumbnail)
                                     break
                                 except (NetworkError, TimedOut, RetryAfter) as exc:
                                     if attempt == 2:
@@ -537,7 +547,8 @@ async def callback(update, ctx):
         return await query.edit_message_text("Upload type saved.", reply_markup=options_keyboard(k))
     if data == "opt:captions":
         current = store.get(["caption_type", *k], "original")
-        choices = [("original", "Original Caption"), ("specs", "File Specs")]
+        choices = [("original", "Original Caption"), ("specs", "File Specs"),
+                   ("none", "No Caption")]
         return await query.edit_message_text(
             "Captions Types — choose output caption:",
             reply_markup=keyboard([[((("✓ " if current == value else "") + label),
@@ -545,7 +556,7 @@ async def callback(update, ctx):
                                   + [[("⬅ Back", "opt:back")]]))
     if data.startswith("captiontype:"):
         value = data.split(":", 1)[1]
-        if value not in {"original", "specs"}:
+        if value not in {"original", "specs", "none"}:
             return
         store.put(["caption_type", *k], value)
         return await query.edit_message_text("Caption type saved.",

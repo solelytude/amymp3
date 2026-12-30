@@ -7,8 +7,8 @@ Telegram batch audio converter. Send audio or video files together; after a shor
 - Duration: enter a start-end range in seconds or HH:MM:SS, then choose a format.
 - /again <output message ID> reuses its original. References, caption preferences, and settings persist in SQLite under DATA_DIR; mount a Railway volume at /app/data for persistence.
 - /cancel stops selection, editing, queued batches, or active encoding.
-- /options includes Levels Editor, Encoding Mode, Clean Storage, Delete Files, Cover Art, Output File Name, Caption Type, Upload Type, Manage Users (admins), Help, and Close. Caption modes are Original Caption and File Specs. Upload Type defaults to Auto (Telegram audio/voice); Document always sends files as documents.
-- Native MP3 ID3 tags (including custom frames and artwork) are retained where the output format supports them.
+- /options includes Levels Editor, Encoding Mode, Clean Storage, Delete Files, Cover Art, Output File Name, Caption Type, Upload Type, Manage Users (admins), Help, and Close. Caption modes are Original Caption, File Specs, and No Caption. Upload Type defaults to Auto (Telegram audio/voice); Document always sends files as documents.
+- Native MP3 ID3 tags (including custom frames and artwork) are retained where the output format supports them. Embedded MP3/M4A artwork is also sent as Telegram's separate audio thumbnail when Auto upload is selected.
 
 ## Local Telegram Bot API
 

@@ -22,12 +22,18 @@ class UploadTypeTests(unittest.TestCase):
                 for name in ("send_audio", "send_voice", "send_document"):
                     setattr(api, name, AsyncMock(return_value="sent"))
                 upload = MagicMock()
-                result = asyncio.run(upload_type.send_output(api, 1, upload, mode, setting, "caption", None, "reply"))
+                thumbnail = MagicMock() if mode in {"abr", "vbr", "cbr", "m4a"} and setting == "auto" else None
+                result = asyncio.run(upload_type.send_output(
+                    api, 1, upload, mode, setting, "caption", None, "reply", thumbnail=thumbnail))
                 self.assertEqual(result, "sent")
                 self.assertEqual(upload.mimetype, mime)
                 call = getattr(api, method).await_args.kwargs
                 self.assertEqual(call["caption"], "caption")
                 self.assertEqual(call["reply_parameters"], "reply")
+                if method == "send_audio" and thumbnail is not None:
+                    self.assertIs(call["thumbnail"], thumbnail)
+                else:
+                    self.assertNotIn("thumbnail", call)
                 for name in ("send_audio", "send_voice", "send_document"):
                     self.assertEqual(getattr(api, name).await_count, int(name == method))
 

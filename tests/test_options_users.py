@@ -53,10 +53,13 @@ class OptionsUsersTests(unittest.TestCase):
         asyncio.run(bot.callback(update, MagicMock()))
         rows = query.edit_message_text.await_args.kwargs["reply_markup"].inline_keyboard
         self.assertEqual([row[0].callback_data for row in rows],
-                         ["captiontype:original", "captiontype:specs", "opt:back"])
+                         ["captiontype:original", "captiontype:specs", "captiontype:none", "opt:back"])
         query.data = "captiontype:specs"
         asyncio.run(bot.callback(update, MagicMock()))
         self.assertEqual(self.store.get(["caption_type", *k]), "specs")
+        query.data = "captiontype:none"
+        asyncio.run(bot.callback(update, MagicMock()))
+        self.assertEqual(self.store.get(["caption_type", *k]), "none")
 
     def test_admin_add_remove_and_reject_nonadmin(self):
         k = (1, 1159022476)
