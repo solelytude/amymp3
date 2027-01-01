@@ -40,6 +40,8 @@ batches, active, editing = {}, {}, {}
 processing_tasks = {}
 lock = asyncio.Semaphore(1)
 DEBOUNCE = 2.5
+MAX_INPUT_BYTES = 2000 * 1024 * 1024
+MAX_OUTPUT_BYTES = 2000 * 1024 * 1024
 MODES = ("abr", "vbr", "cbr")
 DATA_DIR = Path(os.getenv("DATA_DIR", "data"))
 DEFAULT_ADMIN_ID = 1159022476
@@ -174,6 +176,10 @@ async def receive_message(update, ctx, message=None):
     media = msg.document or msg.audio or msg.voice or msg.video or msg.video_note
     if not media:
         return
+    size = int(getattr(media, "file_size", 0) or 0)
+    if size > MAX_INPUT_BYTES:
+        await msg.reply_text("❌ Input exceeds the 2000 MiB Local Bot API limit.")
+        return
     if k not in batches or batches[k].get("shown"):
         batches[k] = {"files": [], "token": uuid.uuid4().hex[:12], "last": time.monotonic()}
     name = getattr(media, "file_name", None) or f"media_{msg.message_id}"
@@ -243,6 +249,8 @@ async def _process_batch_locked(k, ctx, files, selected_mode, level, cut, status
                             elapsed, output_duration, metrics = await measure_convert(source_path, destination, selected_mode, level, *(cut or (None, None)), cover_policy=store.get(["cover_art", *k], "original"))
                             if not destination.exists() or not destination.stat().st_size:
                                 raise RuntimeError("Encoder produced no output")
+                            if destination.stat().st_size > MAX_OUTPUT_BYTES:
+                                raise RuntimeError("Output exceeds the 2000 MiB Local Bot API limit.")
                             stage = "UPLOAD"
                             await progress(status_message, "📤 Uploading", item["name"], index, total)
                             caption = f"/again_{item['source']}"
