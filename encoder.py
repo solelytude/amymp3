@@ -220,8 +220,14 @@ def copy_tags(src, dest, mode):
                     base64.b64encode(pic.write()).decode("ascii"))
         target.save()
 
+MAX_INPUT_BYTES = 2000 * 1024 * 1024
+MAX_OUTPUT_BYTES = 2000 * 1024 * 1024
+
+
 async def convert(src, dest, mode, level=None, start=None, end=None, cover_policy='original'):
     src, dest = Path(src), Path(dest)
+    if src.stat().st_size > MAX_INPUT_BYTES:
+        raise ValueError("Input exceeds the 2000 MiB Local Bot API limit.")
     duration = await probe(src)
     if start is not None or end is not None:
         start = 0 if start is None else float(start)
@@ -243,6 +249,8 @@ async def convert(src, dest, mode, level=None, start=None, end=None, cover_polic
         copy_tags(src, dest, mode)
         from output_options import apply_cover
         apply_cover(dest, cover_policy)
+        if dest.stat().st_size > MAX_OUTPUT_BYTES:
+            raise ValueError("Output exceeds the 2000 MiB Local Bot API limit.")
         actual = await probe(dest)
         if abs(actual-duration) > 0.25: raise ValueError(f"Duration mismatch: {duration:.3f}s vs {actual:.3f}s")
         return duration, actual
